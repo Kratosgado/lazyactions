@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported runners, so binaries run on older glibc too.
+          - { target: linux-x86_64, runner: ubuntu-22.04 }
+          - { target: linux-arm64, runner: ubuntu-22.04-arm }
+          - { target: macos-arm64, runner: macos-15 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Ubuntu 22.04 ships an older Clang than Blood needs.
+      - name: Install Clang 18
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+          sudo bash /tmp/llvm.sh 18
+          echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
+
+      - name: Install Blood
+        run: |
+          scripts/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+      - run: blood check
+      - run: blood test
+      - run: blood build lazyactions.main -o lazyactions
+      - run: ./lazyactions --version
+
+      - name: Package
+        run: tar -czf lazyactions-${{ matrix.target }}.tar.gz lazyactions LICENSE README.md config.example.yml
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lazyactions-${{ matrix.target }}
+          path: lazyactions-${{ matrix.target }}.tar.gz
+          if-no-files-found: error

@@ -1,5 +1,9 @@
 namespace lazyactions
 
+pub const VERSION: str = "0.1.0"
+
+const USAGE: str = "usage: lazyactions [PATH]\n\n  PATH           a directory inside a GitHub repository (default: .)\n  -h, --help     show this help\n  -V, --version  show the version"
+
 const BANNER: str = r#"
  _                      _        _   _
 | |    __ _ _____   _  / \   ___| |_(_) ___  _ __  ___
@@ -8,6 +12,11 @@ const BANNER: str = r#"
 |_____\__,_/___|\__, /_/   \_\___|\__|_|\___/|_| |_|___/
                |___/
 "#
+
+fn print_line(text: str) needs { std.sys.Stdio } {
+    // Nothing to do when stdout is gone, as with `lazyactions -h | head -0`.
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$text\n"))? } catch { std.sys.IoError { .. } => () }
+}
 
 fn start(dir: str) -> str needs { std.sys.Process } fails { RepoError, GhError } {
     let repo = detect_repo(dir)?
@@ -24,6 +33,14 @@ pub fn main() -> u8 {
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     } {
         let args = std.os.args()
+        if args.len() > 0 && (args[0] == "--version" || args[0] == "-V") {
+            print_line("lazyactions $VERSION")
+            return 0u8
+        }
+        if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
+            print_line(USAGE)
+            return 0u8
+        }
         let dir: str = if args.len() > 0 { args[0].clone() } else { "." }
         let repo = try { start(dir)? } catch {
             RepoError { message } => {

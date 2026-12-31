@@ -10,13 +10,45 @@ variables and environments added.
 - `git`, and a repository whose `origin` is on github.com
 - `wl-copy`, `xclip` or `pbcopy` for copying (without one, the text is shown to copy by hand)
 
-## Run
+## Install
+
+Linux (x86-64, arm64) and macOS (Apple Silicon):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Kratosgado/lazyactions/main/install.sh | sh
+```
+
+It verifies the download against the release checksums and installs to `~/.local/bin`
+(`INSTALL_DIR` and `LAZYACTIONS_VERSION` override). You can also take an archive from
+[Releases](https://github.com/Kratosgado/lazyactions/releases).
+
+Arch Linux:
+
+```sh
+git clone https://github.com/Kratosgado/lazyactions.git
+cd lazyactions/packaging/aur && makepkg -si
+```
+
+From source, with [Blood](https://github.com/anomalyco/blood) and Clang:
 
 ```sh
 blood build lazyactions.main -o lazyactions
-./lazyactions              # the repository you are in
-./lazyactions /path/to/repo
 ```
+
+Windows is not supported.
+
+## Run
+
+```sh
+lazyactions                # the repository you are in
+lazyactions /path/to/repo
+```
+
+## Releasing
+
+Set the version in `package.blood` and `main.blood`, commit, then push a tag such as `v0.2.0`.
+CI builds the three targets and publishes them. Then update `pkgver` and the checksums in
+`packaging/aur/PKGBUILD`.
 
 ## Configuration
 

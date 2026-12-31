@@ -1,0 +1,402 @@
+namespace lazyactions
+
+@derive(Copy, Eq)
+pub enum Section { Actions, Secrets, Variables, Environments }
+
+@derive(Copy, Eq)
+pub enum Pane { Workflows, Runs, Jobs, Targets, Secrets, Variables, Environments }
+
+@derive(Copy, Eq)
+pub enum DetailTab { Logs, Info }
+
+/// Work for a background task.
+pub enum Request {
+    Branch,
+    Workflows,
+    Runs { workflow: u64 },
+    Jobs { run: u64 },
+    Logs { job: u64 },
+    Cancel { run: u64 },
+    Rerun { run: u64 },
+    RerunFailed { run: u64 },
+    Trigger { workflow: u64, name: str, branch: str },
+    Environments,
+    Secrets { env: str },
+    Variables { env: str },
+    SetSecret { env: str, name: str, value: str },
+    DeleteSecret { env: str, name: str },
+    SetVariable { env: str, name: str, value: str, exists: bool },
+    DeleteVariable { env: str, name: str },
+    CreateEnvironment { name: str },
+    DeleteEnvironment { name: str },
+    Copy { text: str },
+}
+
+/// What to reload after a change.
+pub enum Reload {
+    Runs,
+    Secrets { env: str },
+    Variables { env: str },
+    Environments,
+}
+
+/// A finished `Request`.
+pub enum Reply {
+    Branch { name: str },
+    Workflows { items: Vec<Workflow> },
+    Runs { workflow: u64, items: Vec<Run> },
+    Jobs { run: u64, items: Vec<Job> },
+    Logs { job: u64, text: str },
+    LogsFailed { job: u64 },
+    Done { note: str, reload: Reload },
+    Environments { items: Vec<Environment> },
+    Secrets { env: str, items: Vec<Secret> },
+    Variables { env: str, items: Vec<Variable> },
+    Copied { text: str, ok: bool },
+    Failed { message: str },
+}
+
+@derive(Copy, Eq)
+pub enum LogState { Empty, Queued, Running, Loading, Loaded, Failed }
+
+@derive(Copy, Eq)
+pub enum FormKind { NewSecret, EditSecret, NewVariable, EditVariable, NewEnvironment }
+
+pub struct Form {
+    pub kind: FormKind
+    pub env: str
+    pub name: str
+    pub value: str
+    /// 0 is the name, 1 the value.
+    pub field: u8
+    pub problem: str
+}
+
+pub struct Confirm {
+    pub message: str
+    pub action: Request
+}
+
+/// What a click on a screen cell does.
+@derive(Copy)
+pub enum Target_ {
+    Panel { pane: Pane },
+    Row { pane: Pane, index: u64 },
+    Step { index: i64 },
+    Section { section: Section },
+    Tab { tab: DetailTab },
+}
+
+@derive(Copy)
+pub struct Hit {
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub target: Target_
+}
+
+pub struct State {
+    pub repo: str
+    pub branch: str
+    pub section: Section
+    pub pane: Pane
+    pub tab: DetailTab
+
+    pub workflows: List<Workflow>
+    pub runs: List<Run>
+    pub jobs: List<Job>
+    pub environments: List<Environment>
+    pub targets: List<Target>
+    pub secrets: List<Secret>
+    pub variables: List<Variable>
+    /// The workflow `runs` belongs to, and the run `jobs` belongs to.
+    pub runs_for: u64
+    pub jobs_for: u64
+
+    pub log: ParsedLog
+    pub log_job: u64
+    pub log_state: LogState
+    pub step: i64
+    pub step_focused: bool
+    pub rows: Vec<LogRow>
+    /// The width `rows` was wrapped to; 0 means stale.
+    pub rows_width: u64
+    pub log_top: u64
+    pub log_height: u64
+    pub follow: bool
+    pub fullscreen: bool
+
+    pub help: bool
+    pub confirm: Option<Confirm>
+    pub form: Option<Form>
+    pub filtering: bool
+    pub filter_text: str
+
+    pub pending: u64
+    pub error: str
+    pub flash: str
+    pub flash_ms: u64
+    pub flash_until: u64
+    pub polled_at: u64
+
+    pub cols: u64
+    pub height: u64
+    pub mouse_x: u64
+    pub hits: Vec<Hit>
+    pub theme: Theme
+    /// Requests waiting to be handed to the background tasks.
+    pub outbox: Vec<Request>
+}
+
+pub fn State.new(move repo: str) -> State {
+    let targets = List.new<Target>()
+    let first: Vec<Target> = [Target { env: "" }]
+    targets.set_items(move first)
+    State {
+        repo,
+        branch: "",
+        section: .Actions,
+        pane: .Workflows,
+        tab: .Logs,
+        workflows: List.new<Workflow>(),
+        runs: List.new<Run>(),
+        jobs: List.new<Job>(),
+        environments: List.new<Environment>(),
+        targets,
+        secrets: List.new<Secret>(),
+        variables: List.new<Variable>(),
+        runs_for: 0,
+        jobs_for: 0,
+        log: parse_log(""),
+        log_job: 0,
+        log_state: .Empty,
+        step: -1,
+        step_focused: true,
+        rows: [],
+        rows_width: 0,
+        log_top: 0,
+        log_height: 0,
+        follow: true,
+        fullscreen: false,
+        help: false,
+        confirm: .None,
+        form: .None,
+        filtering: false,
+        filter_text: "",
+        pending: 0,
+        error: "",
+        flash: "",
+        flash_ms: 0,
+        flash_until: 0,
+        polled_at: 0,
+        cols: 80,
+        height: 24,
+        mouse_x: 0,
+        hits: [],
+        theme: Theme.lazygit(),
+        outbox: [],
+    }
+}
+
+pub fn State.ask(mut s: State, move r: Request) {
+    s.pending += 1
+    s.outbox.push(move r)
+}
+
+pub fn State.note(mut s: State, move text: str, ms: u64) {
+    s.flash = text
+    s.flash_ms = ms
+    s.flash_until = 0
+}
+
+/// The repository (empty) or environment that secrets and variables are shown for.
+pub fn State.env(s: State) -> str {
+    if s.targets.current() is .Some(t) { t.env.clone() } else { "" }
+}
+
+pub fn State.clear_log(mut s: State) {
+    s.log = parse_log("")
+    s.log_job = 0
+    s.log_state = .Empty
+    s.step = -1
+    s.step_focused = true
+    s.rows_width = 0
+    s.log_top = 0
+    s.follow = true
+}
+
+/// Points the log view at the selected job, asking for its log once it has finished.
+pub fn State.show_job(mut s: State) {
+    let .Some(job) = s.jobs.current() else {
+        s.clear_log()
+        return
+    }
+    let done = job.is_completed()
+    if job.id == s.log_job {
+        // Already showing it: only react to it finishing.
+        if done && (s.log_state == .Queued || s.log_state == .Running) {
+            s.log_state = .Loading
+            s.ask(.Logs(job.id))
+        } else if !done {
+            s.log_state = if job.status == "queued" { .Queued } else { .Running }
+        }
+        return
+    }
+    s.clear_log()
+    s.log_job = job.id
+    if done {
+        s.log_state = .Loading
+        s.ask(.Logs(job.id))
+    } else {
+        s.log_state = if job.status == "queued" { .Queued } else { .Running }
+    }
+}
+
+pub fn State.load_jobs(mut s: State) {
+    let .Some(run) = s.runs.current() else {
+        s.jobs.clear()
+        s.jobs_for = 0
+        s.clear_log()
+        return
+    }
+    if s.jobs_for != run.id {
+        s.jobs.clear()
+        s.clear_log()
+        s.jobs_for = run.id
+    }
+    s.ask(.Jobs(run.id))
+}
+
+pub fn State.load_runs(mut s: State) {
+    let .Some(wf) = s.workflows.current() else { return }
+    if s.runs_for != wf.id {
+        s.runs.clear()
+        s.jobs.clear()
+        s.jobs_for = 0
+        s.clear_log()
+        s.runs_for = wf.id
+    }
+    s.ask(.Runs(wf.id))
+}
+
+pub fn State.load_values(mut s: State) {
+    if s.section == .Secrets {
+        s.secrets.clear()
+        s.ask(.Secrets(s.env()))
+    } else if s.section == .Variables {
+        s.variables.clear()
+        s.ask(.Variables(s.env()))
+    }
+}
+
+pub fn State.refresh(mut s: State) {
+    s.error = ""
+    if s.section == .Actions {
+        s.ask(.Workflows)
+    } else {
+        s.ask(.Environments)
+        s.load_values()
+    }
+}
+
+pub fn State.open_section(mut s: State, section: Section) {
+    if s.section == section { return }
+    s.section = section
+    s.fullscreen = false
+    s.filtering = false
+    s.error = ""
+    s.pane = match section {
+        .Actions => .Workflows,
+        .Secrets => .Secrets,
+        .Variables => .Variables,
+        .Environments => .Environments,
+    }
+    if section != .Actions {
+        s.ask(.Environments)
+        s.load_values()
+    }
+}
+
+fn State.set_environments(mut s: State, move items: Vec<Environment>) {
+    let targets: Vec<Target> = [Target { env: "" }]
+    for e in items { targets.push(Target { env: e.name.clone() }) }
+    let before = s.env()
+    s.targets.set_items(move targets)
+    s.environments.set_items(move items)
+    // The environment being shown is gone, so show what is selected now.
+    if before != s.env() { s.load_values() }
+}
+
+/// Applies a finished request.
+pub fn State.receive(mut s: State, move reply: Reply) {
+    if s.pending > 0 { s.pending -= 1 }
+    match move reply {
+        .Branch { name } => s.branch = name,
+        .Workflows { items } => {
+            s.workflows.set_items(move items)
+            s.load_runs()
+        }
+        .Runs { workflow, items } => {
+            // A late answer for a workflow no longer selected is dropped.
+            if workflow != s.runs_for { return }
+            s.runs.set_items(move items)
+            s.load_jobs()
+        }
+        .Jobs { run, items } => {
+            if run != s.jobs_for { return }
+            s.jobs.set_items(move items)
+            s.show_job()
+        }
+        .Logs { job, text } => {
+            if job != s.log_job { return }
+            s.log = parse_log(text)
+            s.log_state = .Loaded
+            s.rows_width = 0
+        }
+        .LogsFailed { job } => {
+            if job == s.log_job { s.log_state = .Failed }
+        }
+        .Done { note, reload } => {
+            s.note(move note, 2000)
+            match reload {
+                .Runs => s.load_runs(),
+                .Environments => s.ask(.Environments),
+                .Secrets { env } => {
+                    if s.section == .Secrets && env == s.env() { s.ask(.Secrets(env.clone())) }
+                }
+                .Variables { env } => {
+                    if s.section == .Variables && env == s.env() { s.ask(.Variables(env.clone())) }
+                }
+            }
+        }
+        .Environments { items } => s.set_environments(move items),
+        .Secrets { env, items } => {
+            if env == s.env() { s.secrets.set_items(move items) }
+        }
+        .Variables { env, items } => {
+            if env == s.env() { s.variables.set_items(move items) }
+        }
+        .Copied { text, ok } => {
+            if ok { s.note("Copied: $text", 2000) } else { s.note("Copy by hand: $text", 3000) }
+        }
+        .Failed { message } => s.error = message,
+    }
+}
+
+/// Runs on every frame: stamps and expires the flash message, and polls while work is running.
+pub fn State.tick(mut s: State, now: u64) {
+    if !s.flash.is_empty() {
+        if s.flash_until == 0 {
+            s.flash_until = now + s.flash_ms * 1_000_000
+        } else if now >= s.flash_until {
+            s.flash = ""
+        }
+    }
+    if s.polled_at == 0 { s.polled_at = now }
+    if now < s.polled_at + 5_000_000_000 { return }
+    s.polled_at = now
+    if s.section != .Actions || s.pending > 0 { return }
+    let busy = false
+    for r in s.runs.all { if r.is_running() { busy = true } }
+    if busy { s.load_runs() }
+}

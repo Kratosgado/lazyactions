@@ -1,0 +1,291 @@
+namespace lazyactions
+
+fn workflow(id: u64, name: str) -> Workflow {
+    Workflow { id, name: name.clone(), path: ".github/workflows/ci.yml", state: "active", url: "https://github.com/o/r/w" }
+}
+
+fn run(id: u64, status: str, conclusion: str) -> Run {
+    Run {
+        id, number: id, status: status.clone(), conclusion: conclusion.clone(), branch: "main",
+        event: "push", actor: "octocat", url: "https://github.com/o/r/runs/$id", created: "2026-01-02T03:04:05Z",
+    }
+}
+
+fn job(id: u64, name: str, status: str) -> Job {
+    Job { id, name: name.clone(), status: status.clone(), conclusion: "success", url: "", steps: [] }
+}
+
+fn loaded() -> State {
+    let s = State.new("o/r")
+    let wfs: Vec<Workflow> = [workflow(1, "CI"), workflow(2, "Release")]
+    s.receive(.Workflows(move wfs))
+    let runs: Vec<Run> = [run(10, "completed", "failure"), run(11, "in_progress", "")]
+    s.receive(.Runs { workflow: 1, items: move runs })
+    let jobs: Vec<Job> = [job(100, "build", "completed"), job(101, "test", "queued")]
+    s.receive(.Jobs { run: 10, items: move jobs })
+    s.outbox.clear()
+    s.pending = 0
+    s
+}
+
+fn press(mut s: State, c: u32) { let _ = s.key(c, 0) }
+
+fn type_text(mut s: State, text: str) {
+    for b in std.bytes.of_str(text) { press(mut s, b.to_u32()) }
+}
+
+fn screen_text(mut s: State, w: u64, h: u64) -> str {
+    let out = ""
+    for line in s.screen(w, h) {
+        out.push(line.text())
+        out.push("\n")
+    }
+    out
+}
+
+fn asked_delete_secret(s: State) -> bool {
+    for r in s.outbox {
+        if r is .DeleteSecret { .. } { return true }
+    }
+    false
+}
+
+test "parses github remote urls" {
+    assert parse_github_url("git@github.com:o/r.git")? == "o/r"
+    assert parse_github_url("https://github.com/o/r")? == "o/r"
+    assert parse_github_url("http://github.com/o/r.git")? == "o/r"
+    assert parse_github_url("ssh://git@github.com/o/r.git")? == "o/r"
+    let bad: Vec<str> = ["https://gitlab.com/o/r", "https://github.com/o", "git@github.com:o/r/x", "https://notgithub.com/o/r"]
+    for url in bad {
+        let got: Option<str> = try parse_github_url(url)
+        assert got.is_none()
+    }
+}
+
+test "explains gh failures" {
+    assert explain("gh: Not Found (HTTP 404)").message == "Resource not found"
+    assert explain("gh: API rate limit exceeded (HTTP 403)").retryable()
+    assert !explain("gh: Forbidden (HTTP 403)").retryable()
+    assert explain("gh: Bad Gateway (HTTP 502)").retryable()
+    assert explain("gh: Workflow does not have 'workflow_dispatch' trigger (HTTP 422)\n").status == 422
+    assert explain("").message == "gh failed"
+}
+
+test "removes escape sequences and control characters" {
+    assert clean("\x1b[31mred\x1b[0m\r\tx\x07") == "red    x"
+}
+
+test "truncates and wraps by display width" {
+    assert truncate("abcdef", 10) == "abcdef"
+    assert truncate("abcdef", 5) == "ab..."
+    assert truncate("héllo wörld", 6) == "hél..."
+    let parts = wrap("abcdefg", 3)
+    assert parts.len() == 3
+    assert parts[2] == "g"
+}
+
+test "redacts credentials" {
+    let token = "ghp_${repeat("a", 36)}"
+    assert sanitize_logs("use $token now") == "use [REDACTED] now"
+    assert sanitize_logs("password=hunter2hunter2 ok") == "[REDACTED] ok"
+    assert sanitize_logs("AKIAABCDEFGHIJKLMNOP") == "[REDACTED]"
+    assert sanitize_logs("nothing to hide") == "nothing to hide"
+    assert sanitize_logs("gho_${repeat("b", 36)}") == "[REDACTED]"
+    assert sanitize_logs("ghs_${repeat("c", 36)}") == "[REDACTED]"
+    assert sanitize_logs("github_pat_${repeat("d", 22)}_${repeat("e", 59)}") == "[REDACTED]"
+    assert sanitize_logs("AWS_SECRET_ACCESS_KEY = ${repeat("f", 40)}") == "[REDACTED]"
+}
+
+test "splits a job log into steps" {
+    let log = parse_log("2026-01-02T03:04:05.1234567Z ##[group]Run make\nhello\n##[endgroup]\nbetween\n##[group]still running\nx")
+    assert log.steps.len() == 2
+    assert log.steps[0].name == "Run make"
+    assert log.steps[0].end == 3
+    assert log.steps[1].end == 6
+    assert log_rows(log, 0, 80).len() == 3
+    assert log_rows(log, -1, 80).len() == 6
+    let rows = log_rows(log, 0, 80)
+    assert rows[0].time == "03:04:05"
+    assert rows[0].kind == .Group
+}
+
+test "marks keywords only as whole words" {
+    let pieces = keyword_pieces("tests failed, token ok")
+    assert pieces.len() == 4
+    assert pieces[1].class == .Bad
+    assert pieces[3].class == .Good
+}
+
+test "filters and keeps the selection across reloads" {
+    let s = loaded()
+    s.pane = .Workflows
+    press(mut s, terminal.KEY_DOWN)
+    let wfs: Vec<Workflow> = [workflow(3, "Nightly"), workflow(1, "CI"), workflow(2, "Release")]
+    s.receive(.Workflows(move wfs))
+    let current = s.workflows.current()
+    assert current is .Some(w) && w.id == 2
+    press(mut s, '/')
+    type_text(mut s, "nig")
+    press(mut s, terminal.KEY_ENTER)
+    assert s.workflows.len() == 1
+    press(mut s, '/')
+    press(mut s, terminal.KEY_ESCAPE)
+    assert s.workflows.len() == 3
+}
+
+test "drops answers for a selection that moved on" {
+    let s = loaded()
+    let stale: Vec<Run> = [run(99, "completed", "success")]
+    s.receive(.Runs { workflow: 2, items: move stale })
+    assert s.runs.len() == 2
+}
+
+test "cancel asks first and only for running runs" {
+    let s = loaded()
+    s.pane = .Runs
+    press(mut s, 'c')
+    assert s.confirm.is_none()
+    press(mut s, 'R')
+    assert s.outbox.len() == 1
+    press(mut s, terminal.KEY_DOWN)
+    s.outbox.clear()
+    press(mut s, 'R')
+    assert s.outbox.len() == 0
+    press(mut s, 'c')
+    assert s.confirm.is_some()
+    press(mut s, 'y')
+    assert s.confirm.is_none()
+    assert s.outbox.len() == 1
+}
+
+test "trigger uses the default branch" {
+    let s = loaded()
+    press(mut s, 't')
+    assert s.outbox.len() == 0
+    s.receive(.Branch("trunk"))
+    press(mut s, 't')
+    assert s.outbox.len() == 1
+    let asked = false
+    for r in s.outbox {
+        if r is .Trigger { branch, .. } { asked = branch == "trunk" }
+    }
+    assert asked
+}
+
+test "q quits but is text inside a form" {
+    let s = loaded()
+    press(mut s, 'S')
+    press(mut s, 'n')
+    assert !s.key('q', 0)
+    press(mut s, terminal.KEY_ESCAPE)
+    assert s.key('q', 0)
+}
+
+test "creates a secret and never draws its value" {
+    let s = loaded()
+    press(mut s, 'S')
+    s.outbox.clear()
+    press(mut s, 'n')
+    type_text(mut s, "1BAD")
+    press(mut s, terminal.KEY_ENTER)
+    type_text(mut s, "v")
+    press(mut s, terminal.KEY_ENTER)
+    assert s.form.is_some()
+    assert s.outbox.len() == 0
+    press(mut s, terminal.KEY_TAB)
+    let _ = s.key('u', terminal.MOD_CTRL)
+    type_text(mut s, "API_KEY")
+    press(mut s, terminal.KEY_TAB)
+    let _ = s.key('u', terminal.MOD_CTRL)
+    s.paste("line one\r\nline two")
+    let drawn = screen_text(mut s, 100, 30)
+    assert !drawn.contains("line one")
+    assert drawn.contains("•")
+    press(mut s, terminal.KEY_ENTER)
+    assert s.form.is_none()
+    let sent = false
+    for r in s.outbox {
+        if r is .SetSecret { name, value, .. } { sent = name == "API_KEY" && value == "line one\nline two" }
+    }
+    assert sent
+}
+
+test "deletes a secret only after confirmation" {
+    let s = loaded()
+    press(mut s, 'S')
+    let items: Vec<Secret> = [Secret { name: "TOKEN", created: "", updated: "" }]
+    s.receive(.Secrets { env: "", items: move items })
+    s.outbox.clear()
+    press(mut s, 'd')
+    press(mut s, 'n')
+    assert !asked_delete_secret(s)
+    press(mut s, 'd')
+    press(mut s, 'y')
+    assert asked_delete_secret(s)
+}
+
+test "environments scope secrets and variables" {
+    let s = loaded()
+    press(mut s, 'E')
+    let envs: Vec<Environment> = [Environment {
+        name: "prod", url: "", created: "", updated: "", wait_minutes: 5, reviewers: [],
+        prevent_self_review: true, branch_policy: "any branch",
+    }]
+    s.receive(.Environments(move envs))
+    assert screen_text(mut s, 100, 30).contains("5 minutes")
+    press(mut s, terminal.KEY_ENTER)
+    assert s.section == .Secrets
+    assert s.env() == "prod"
+    assert target_path("o/r", "my env") == "repos/o/r/environments/my%20env"
+    let old: Vec<Secret> = [Secret { name: "REPO_ONLY", created: "", updated: "" }]
+    s.receive(.Secrets { env: "", items: move old })
+    assert s.secrets.len() == 0
+}
+
+test "draws the layout and follows clicks" {
+    let s = loaded()
+    let lines = s.screen(100, 30)
+    assert lines.len() == 30
+    for line in lines { assert width(line.text()) == 100 }
+    let text = screen_text(mut s, 100, 30)
+    assert text.contains("Workflows") && text.contains("#11 push main") && text.contains("build")
+    // The second row of the runs panel: header, a 9-row panel, then its border.
+    s.click(4, 12)
+    assert s.pane == .Runs
+    assert s.runs.sel == 1
+    s.click(12, 0)
+    assert s.section == .Secrets
+}
+
+test "fits small terminals" {
+    let s = loaded()
+    for w in 1u64..40 {
+        for line in s.screen(w, 8) { assert width(line.text()) <= w }
+    }
+    press(mut s, '?')
+    let _ = s.screen(10, 3)
+}
+
+test "shows the log of a finished job and scrolls it" {
+    let s = loaded()
+    s.pane = .Jobs
+    s.show_job()
+    let log = ""
+    for i in 0..100 { log.push("line $i\n") }
+    s.receive(.Logs { job: 100, text: move log })
+    assert screen_text(mut s, 100, 30).contains("line 99")
+    press(mut s, terminal.KEY_ENTER)
+    press(mut s, terminal.KEY_PAGE_UP)
+    assert !screen_text(mut s, 100, 30).contains("line 99")
+    press(mut s, 'L')
+    assert screen_text(mut s, 100, 30).contains("Logs (fullscreen)")
+}
+
+test "renders through the terminal toolkit" {
+    let s = loaded()
+    let app = tui.TestApp.new<Reply>(100, 30)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Workflows")
+    assert app.contains("[A]ctions")
+    assert app.contains("[q]uit")
+}

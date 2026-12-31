@@ -1,0 +1,16 @@
+# lazyactions config. Copy to ~/.config/lazyactions/config.yml and uncomment what you want to
+# change. Anything left unset comes from your lazygit config, then lazygit's defaults.
+#
+# A colour is a terminal colour name (black red green yellow blue magenta cyan white),
+# "#rrggbb", or a palette number 0-255. Attributes: bold, underline, reverse.
+
+# gui:
+#   border: rounded            # rounded, single, double, bold or hidden
+#   theme:
+#     activeBorderColor: [green, bold]
+#     inactiveBorderColor: [default]
+#     searchingActiveBorderColor: [cyan, bold]
+#     optionsTextColor: [blue]
+#     selectedLineBgColor: [blue, bold]
+#     inactiveViewSelectedLineBgColor: [bold]
+#     defaultFgColor: [default]

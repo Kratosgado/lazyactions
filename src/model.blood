@@ -1,0 +1,212 @@
+namespace lazyactions
+
+/// Something a side panel can list: filtered by `matches`, re-selected after a reload by `key`.
+pub trait Item {
+    /// `needle` is already lower case.
+    fn matches(x: Self, needle: str) -> bool
+    fn key(x: Self) -> str
+}
+
+fn has(haystack: str, needle: str) -> bool {
+    std.text.ascii_lower_str(haystack).contains(needle)
+}
+
+pub struct Workflow {
+    pub id: u64
+    pub name: str
+    pub path: str
+    pub state: str
+    pub url: str
+}
+
+pub struct Run {
+    pub id: u64
+    pub number: u64
+    pub status: str
+    pub conclusion: str
+    pub branch: str
+    pub event: str
+    pub actor: str
+    pub url: str
+    pub created: str
+}
+
+pub struct JobStep {
+    pub name: str
+    pub status: str
+    pub conclusion: str
+}
+
+pub struct Job {
+    pub id: u64
+    pub name: str
+    pub status: str
+    pub conclusion: str
+    pub url: str
+    pub steps: Vec<JobStep>
+}
+
+pub struct Reviewer {
+    pub kind: str
+    pub name: str
+}
+
+pub struct Environment {
+    pub name: str
+    pub url: str
+    pub created: str
+    pub updated: str
+    pub wait_minutes: u64
+    pub reviewers: Vec<Reviewer>
+    pub prevent_self_review: bool
+    /// Which branches may deploy, in words.
+    pub branch_policy: str
+}
+
+/// Where secrets and variables live: the repository (`env` is empty) or one environment.
+pub struct Target {
+    pub env: str
+}
+
+pub struct Secret {
+    pub name: str
+    pub created: str
+    pub updated: str
+}
+
+pub struct Variable {
+    pub name: str
+    pub value: str
+    pub created: str
+    pub updated: str
+}
+
+pub fn Run.is_running(r: Run) -> bool {
+    r.status == "in_progress" || r.status == "queued" || r.status == "waiting" || r.status == "pending"
+}
+
+pub fn Run.is_failed(r: Run) -> bool { r.conclusion == "failure" }
+
+pub fn Job.is_completed(j: Job) -> bool { j.status == "completed" }
+
+impl Item for Workflow {
+    fn matches(x: Workflow, needle: str) -> bool { has(x.name, needle) }
+    fn key(x: Workflow) -> str { "${x.id}" }
+}
+
+impl Item for Run {
+    fn matches(x: Run, needle: str) -> bool { has(x.branch, needle) || has(x.actor, needle) }
+    fn key(x: Run) -> str { "${x.id}" }
+}
+
+impl Item for Job {
+    fn matches(x: Job, needle: str) -> bool { has(x.name, needle) }
+    fn key(x: Job) -> str { "${x.id}" }
+}
+
+impl Item for Environment {
+    fn matches(x: Environment, needle: str) -> bool { has(x.name, needle) }
+    fn key(x: Environment) -> str { x.name.clone() }
+}
+
+impl Item for Target {
+    fn matches(x: Target, needle: str) -> bool { has(x.env, needle) }
+    fn key(x: Target) -> str { x.env.clone() }
+}
+
+impl Item for Secret {
+    fn matches(x: Secret, needle: str) -> bool { has(x.name, needle) }
+    fn key(x: Secret) -> str { x.name.clone() }
+}
+
+impl Item for Variable {
+    fn matches(x: Variable, needle: str) -> bool { has(x.name, needle) }
+    fn key(x: Variable) -> str { x.name.clone() }
+}
+
+/// A filterable list with a selection and a scroll position.
+pub struct List<T> {
+    pub all: Vec<T>
+    /// Indexes into `all` that pass the filter.
+    pub shown: Vec<u64>
+    pub filter: str
+    pub sel: u64
+    pub offset: u64
+    pub height: u64
+}
+
+pub fn List.new<T>() -> List<T> {
+    List<T> { all: [], shown: [], filter: "", sel: 0, offset: 0, height: 0 }
+}
+
+pub fn List.len<T>(l: List<T>) -> u64 { l.shown.len() }
+
+pub fn List.current<T: Item + std.Clone>(l: List<T>) -> Option<T> {
+    if l.sel >= l.shown.len() { return .None }
+    .Some(l.all[l.shown[l.sel]].clone())
+}
+
+fn List.refilter<T: Item>(mut l: List<T>) {
+    let needle = std.text.ascii_lower_str(l.filter)
+    l.shown.clear()
+    for i in 0..l.all.len() {
+        if needle.is_empty() || Item.matches(l.all[i], needle) { l.shown.push(i) }
+    }
+    let n = l.shown.len()
+    if l.sel >= n { l.sel = if n == 0 { 0 } else { n - 1 } }
+    l.scroll_into_view()
+}
+
+/// Replaces the items, keeping the selected one selected when it's still there.
+pub fn List.set_items<T: Item + std.Clone>(mut l: List<T>, move items: Vec<T>) {
+    let keep = if l.current() is .Some(x) { Item.key(x) } else { "" }
+    l.all = items
+    l.refilter()
+    for i in 0..l.shown.len() {
+        if Item.key(l.all[l.shown[i]]) == keep {
+            l.sel = i
+            break
+        }
+    }
+    l.scroll_into_view()
+}
+
+pub fn List.set_filter<T: Item>(mut l: List<T>, filter: str) {
+    l.filter = filter.clone()
+    l.refilter()
+}
+
+pub fn List.clear<T: Item>(mut l: List<T>) {
+    l.all.clear()
+    l.shown.clear()
+    l.sel = 0
+    l.offset = 0
+}
+
+/// Selects row `i`; returns whether the selection moved.
+pub fn List.select<T: Item>(mut l: List<T>, i: u64) -> bool {
+    if i >= l.shown.len() || i == l.sel { return false }
+    l.sel = i
+    l.scroll_into_view()
+    true
+}
+
+pub fn List.next<T: Item>(mut l: List<T>) -> bool { l.select(l.sel + 1) }
+
+pub fn List.prev<T: Item>(mut l: List<T>) -> bool {
+    if l.sel == 0 { false } else { l.select(l.sel - 1) }
+}
+
+pub fn List.set_height<T: Item>(mut l: List<T>, h: u64) {
+    l.height = h
+    l.scroll_into_view()
+}
+
+fn List.scroll_into_view<T: Item>(mut l: List<T>) {
+    if l.height == 0 { return }
+    if l.sel < l.offset { l.offset = l.sel }
+    if l.sel >= l.offset + l.height { l.offset = l.sel + 1 - l.height }
+    let n = l.shown.len()
+    let max = if n > l.height { n - l.height } else { 0 }
+    if l.offset > max { l.offset = max }
+}

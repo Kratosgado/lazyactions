@@ -1,0 +1,166 @@
+namespace lazyactions
+
+/// A `##[group]` block of a job log: lines `start..end`.
+pub struct LogStep {
+    pub name: str
+    pub start: u64
+    pub end: u64
+}
+
+pub struct ParsedLog {
+    pub lines: Vec<str>
+    pub steps: Vec<LogStep>
+}
+
+@derive(Copy, Eq)
+pub enum LineKind {
+    Plain,
+    Error,
+    Warning,
+    Notice,
+    Group,
+    EndGroup,
+}
+
+/// One wrapped row of the log view.
+pub struct LogRow {
+    pub time: str
+    pub text: str
+    pub kind: LineKind
+}
+
+pub fn parse_log(raw: str) -> ParsedLog {
+    let lines = Vec.new<str>()
+    let steps = Vec.new<LogStep>()
+    if raw.is_empty() { return ParsedLog { lines, steps } }
+    for l in raw.trim().split("\n") { lines.push(clean(l)) }
+
+    let open = false
+    let name = ""
+    let start: u64 = 0
+    for i in 0..lines.len() {
+        let at = lines[i].find("##[group]") ?? lines[i].len()
+        if at + 9 < lines[i].len() {
+            if open { steps.push(LogStep { name: name.clone(), start, end: i }) }
+            name = lines[i][at + 9..lines[i].len()].clone()
+            start = i
+            open = true
+        } else if lines[i].contains("##[endgroup]") {
+            if open { steps.push(LogStep { name: name.clone(), start, end: i + 1 }) }
+            open = false
+        }
+    }
+    // A group still open belongs to a job that is running.
+    if open { steps.push(LogStep { name, start, end: lines.len() }) }
+    ParsedLog { lines, steps }
+}
+
+/// Splits `2026-01-02T15:04:05.123Z message` into `15:04:05` and `message`.
+pub fn split_timestamp(line: str) -> (str, str) {
+    let b = std.bytes.of_str(line)
+    if b.len() < 21 || b[4] != 45 || b[7] != 45 || b[10] != 84 || b[13] != 58 || b[16] != 58 || b[19] != 46 {
+        return ("", line.clone())
+    }
+    let i: u64 = 20
+    while i < b.len() && b[i] >= 48 && b[i] <= 57 { i += 1 }
+    if i >= b.len() || b[i] != 90 { return ("", line.clone()) }
+    i += 1
+    while i < b.len() && b[i] == 32 { i += 1 }
+    (line[11..19].clone(), line[i..line.len()].clone())
+}
+
+pub fn line_kind(text: str) -> LineKind {
+    if text.contains("##[error]") {
+        .Error
+    } else if text.contains("##[warning]") {
+        .Warning
+    } else if text.contains("##[notice]") {
+        .Notice
+    } else if text.contains("##[group]") {
+        .Group
+    } else if text.contains("##[endgroup]") {
+        .EndGroup
+    } else {
+        .Plain
+    }
+}
+
+/// The rows to show for step `step` (-1 for the whole log), wrapped to `max` columns.
+pub fn log_rows(log: ParsedLog, step: i64, max: u64) -> Vec<LogRow> {
+    let from: u64 = 0
+    let to = log.lines.len()
+    if step >= 0 {
+        let i = step.to_u64()
+        if i >= log.steps.len() { return [] }
+        from = log.steps[i].start
+        to = log.steps[i].end
+    }
+    let rows = Vec.new<LogRow>()
+    for i in from..to {
+        let (time, text) = split_timestamp(log.lines[i])
+        let kind = line_kind(text)
+        let room = if time.is_empty() || max <= 9 { max } else { max - 9 }
+        let first = true
+        for piece in wrap(text, room) {
+            let t: str = if first { time.clone() } else if time.is_empty() { "" } else { "        " }
+            rows.push(LogRow { time: t, text: piece.clone(), kind })
+            first = false
+        }
+    }
+    rows
+}
+
+@derive(Copy, Eq)
+pub enum Word {
+    Other,
+    Bad,
+    Warn,
+    Good,
+}
+
+fn word_class(w: str) -> Word {
+    let l = std.text.ascii_lower_str(w)
+    if l == "error" || l == "failed" || l == "failure" || l == "panic" {
+        .Bad
+    } else if l == "warning" || l == "warn" {
+        .Warn
+    } else if l == "success" || l == "passed" || l == "ok" {
+        .Good
+    } else {
+        .Other
+    }
+}
+
+fn is_word_byte(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+pub struct Piece {
+    pub text: str
+    pub class: Word
+}
+
+/// `text` cut into runs so that error, warning and success words can be coloured.
+pub fn keyword_pieces(text: str) -> Vec<Piece> {
+    let b = std.bytes.of_str(text)
+    let out = Vec.new<Piece>()
+    let plain: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if !is_word_byte(b[i]) {
+            i += 1
+            continue
+        }
+        let j = i
+        while j < b.len() && is_word_byte(b[j]) { j += 1 }
+        let class = word_class(text[i..j].clone())
+        if class != .Other {
+            if i > plain { out.push(Piece { text: text[plain..i].clone(), class: .Other }) }
+            out.push(Piece { text: text[i..j].clone(), class })
+            plain = j
+        }
+        i = j
+    }
+    if b.len() > plain { out.push(Piece { text: text[plain..b.len()].clone(), class: .Other }) }
+    out
+}

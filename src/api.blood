@@ -1,0 +1,342 @@
+namespace lazyactions
+
+// The GitHub REST endpoints, through `gh api`.
+
+@derive(std.Json)
+struct RepoDto { default_branch: str }
+
+@derive(std.Json)
+struct WorkflowDto { id: u64, name: str, path: str, state: str, html_url: Option<str> }
+@derive(std.Json)
+struct WorkflowsDto { workflows: Vec<WorkflowDto> }
+
+@derive(std.Json)
+struct ActorDto { login: str }
+
+@derive(std.Json)
+struct RunDto {
+    id: u64
+    run_number: u64
+    status: Option<str>
+    conclusion: Option<str>
+    head_branch: Option<str>
+    event: str
+    actor: Option<ActorDto>
+    html_url: str
+    created_at: str
+}
+@derive(std.Json)
+struct RunsDto { workflow_runs: Vec<RunDto> }
+
+@derive(std.Json)
+struct StepDto { name: str, status: str, conclusion: Option<str> }
+@derive(std.Json)
+struct JobDto {
+    id: u64
+    name: str
+    status: str
+    conclusion: Option<str>
+    html_url: Option<str>
+    steps: Option<Vec<StepDto>>
+}
+@derive(std.Json)
+struct JobsDto { jobs: Vec<JobDto> }
+
+@derive(std.Json)
+struct WhoDto { login: Option<str>, slug: Option<str>, name: Option<str> }
+@derive(std.Json)
+struct ReviewerDto {
+    @std.Json(rename: "type")
+    kind: str
+    reviewer: WhoDto
+}
+@derive(std.Json)
+struct RuleDto {
+    @std.Json(rename: "type")
+    kind: str
+    wait_timer: Option<u64>
+    reviewers: Option<Vec<ReviewerDto>>
+    prevent_self_review: Option<bool>
+}
+@derive(std.Json)
+struct BranchPolicyDto { protected_branches: bool, custom_branch_policies: bool }
+@derive(std.Json)
+struct EnvironmentDto {
+    name: str
+    html_url: Option<str>
+    created_at: Option<str>
+    updated_at: Option<str>
+    protection_rules: Option<Vec<RuleDto>>
+    deployment_branch_policy: Option<BranchPolicyDto>
+}
+@derive(std.Json)
+struct EnvironmentsDto { environments: Vec<EnvironmentDto> }
+
+@derive(std.Json)
+struct SecretDto { name: str, created_at: str, updated_at: str }
+@derive(std.Json)
+struct SecretsDto { secrets: Vec<SecretDto> }
+
+@derive(std.Json)
+struct VariableDto { name: str, value: str, created_at: str, updated_at: str }
+@derive(std.Json)
+struct VariablesDto { variables: Vec<VariableDto> }
+
+@derive(std.Json)
+struct VariableBody { name: str, value: str }
+
+fn parse<T: std.Json>(text: str) -> T fails { GhError } {
+    try { std.json.decode<T>(text)? } catch {
+        _ => fail GhError { status: 0, message: "unexpected response from GitHub" }
+    }
+}
+
+fn text_or(o: Option<str>) -> str {
+    if o is .Some(v) { v.clone() } else { "" }
+}
+
+fn get(move path: str) -> str needs { std.sys.Process, std.tasks.Tasks } fails { GhError } {
+    let args: Vec<str> = ["api", path]
+    gh_retry(args)?
+}
+
+fn send_request(method: str, move path: str, body: str) -> () needs { std.sys.Process } fails { GhError } {
+    let args: Vec<str> = ["api", "--method", method.clone(), path]
+    if !body.is_empty() {
+        args.push("--input")
+        args.push("-")
+    }
+    let _ = gh(move args, body)?
+}
+
+fn encoded(segment: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, segment)
+    out
+}
+
+/// `repos/o/r/actions` for the repository, `repos/o/r/environments/e` for an environment.
+pub fn target_path(repo: str, env: str) -> str {
+    if env.is_empty() { "repos/$repo/actions" } else { "repos/$repo/environments/${encoded(env)}" }
+}
+
+pub fn default_branch(repo: str) -> str needs { std.sys.Process, std.tasks.Tasks } fails { GhError } {
+    let dto: RepoDto = parse(get("repos/$repo")?)?
+    dto.default_branch.clone()
+}
+
+pub fn list_workflows(repo: str) -> Vec<Workflow> needs { std.sys.Process, std.tasks.Tasks } fails { GhError } {
+    let dto: WorkflowsDto = parse(get("repos/$repo/actions/workflows?per_page=100")?)?
+    let out = Vec.new<Workflow>()
+    for w in dto.workflows {
+        out.push(Workflow {
+            id: w.id,
+            name: clean(w.name),
+            path: clean(w.path),
+            state: w.state.clone(),
+            url: text_or(w.html_url),
+        })
+    }
+    out
+}
+
+pub fn list_runs(repo: str, workflow: u64) -> Vec<Run> needs { std.sys.Process, std.tasks.Tasks } fails { GhError } {
+    let dto: RunsDto = parse(get("repos/$repo/actions/workflows/$workflow/runs?per_page=30")?)?
+    let out = Vec.new<Run>()
+    for r in dto.workflow_runs {
+        out.push(Run {
+            id: r.id,
+            number: r.run_number,
+            status: text_or(r.status),
+            conclusion: text_or(r.conclusion),
+            branch: clean(text_or(r.head_branch)),
+            event: r.event.clone(),
+            actor: if r.actor is .Some(a) { a.login.clone() } else { "" },
+            url: r.html_url.clone(),
+            created: r.created_at.clone(),
+        })
+    }
+    out
+}
+
+pub fn list_jobs(repo: str, run: u64) -> Vec<Job> needs { std.sys.Process, std.tasks.Tasks } fails { GhError } {
+    let dto: JobsDto = parse(get("repos/$repo/actions/runs/$run/jobs?per_page=100")?)?
+    let out = Vec.new<Job>()
+    for j in dto.jobs {
+        let steps = Vec.new<JobStep>()
+        if j.steps is .Some(list) {
+            for s in list {
+                steps.push(JobStep { name: clean(s.name), status: s.status.clone(), conclusion: text_or(s.conclusion) })
+            }
+        }
+        out.push(Job {
+            id: j.id,
+            name: clean(j.name),
+            status: j.status.clone(),
+            conclusion: text_or(j.conclusion),
+            url: text_or(j.html_url),
+            steps,
+        })
+    }
+    out
+}
+
+pub fn job_logs(repo: str, job: u64) -> str needs { std.sys.Process, std.tasks.Tasks } fails { GhError } {
+    let path = "repos/$repo/actions/jobs/$job/logs"
+    // Newer gh refuses to print colour codes without this flag; `clean` strips them afterwards.
+    let args: Vec<str> = ["api", "--allow-escape-sequences", path.clone()]
+    let res = try gh_retry(args)
+    match move res {
+        .Ok(text) => text,
+        .Err(e) => {
+            // An older gh doesn't know the flag, and doesn't need it.
+            if !e.message.contains("unknown flag") { fail e }
+            get(move path)?
+        }
+    }
+}
+
+pub fn cancel_run(repo: str, run: u64) -> () needs { std.sys.Process } fails { GhError } {
+    send_request("POST", "repos/$repo/actions/runs/$run/cancel", "")?
+}
+
+pub fn rerun(repo: str, run: u64) -> () needs { std.sys.Process } fails { GhError } {
+    send_request("POST", "repos/$repo/actions/runs/$run/rerun", "")?
+}
+
+pub fn rerun_failed(repo: str, run: u64) -> () needs { std.sys.Process } fails { GhError } {
+    send_request("POST", "repos/$repo/actions/runs/$run/rerun-failed-jobs", "")?
+}
+
+@derive(std.Json)
+struct DispatchBody {
+    @std.Json(rename: "ref")
+    git_ref: str
+}
+
+pub fn dispatch(repo: str, workflow: u64, branch: str) -> () needs { std.sys.Process } fails { GhError } {
+    let body = std.json.encode(DispatchBody { git_ref: branch.clone() })
+    send_request("POST", "repos/$repo/actions/workflows/$workflow/dispatches", body)?
+}
+
+fn to_environment(e: EnvironmentDto) -> Environment {
+    let wait: u64 = 0
+    let reviewers = Vec.new<Reviewer>()
+    let prevent = false
+    if e.protection_rules is .Some(rules) {
+        for rule in rules {
+            if rule.wait_timer is .Some(m) { wait = m }
+            if rule.prevent_self_review is .Some(p) { prevent = p }
+            if rule.reviewers is .Some(list) {
+                for r in list {
+                    let name = if r.reviewer.login is .Some(v) {
+                        v.clone()
+                    } else if r.reviewer.slug is .Some(v) {
+                        v.clone()
+                    } else {
+                        text_or(r.reviewer.name)
+                    }
+                    reviewers.push(Reviewer { kind: r.kind.clone(), name: clean(name) })
+                }
+            }
+        }
+    }
+    let branches: str = if e.deployment_branch_policy is .Some(p) {
+        if p.protected_branches { "protected branches only" } else { "selected branches and tags" }
+    } else {
+        "any branch"
+    }
+    Environment {
+        name: e.name.clone(),
+        url: text_or(e.html_url),
+        created: text_or(e.created_at),
+        updated: text_or(e.updated_at),
+        wait_minutes: wait,
+        reviewers,
+        prevent_self_review: prevent,
+        branch_policy: branches,
+    }
+}
+
+pub fn list_environments(repo: str) -> Vec<Environment> needs { std.sys.Process, std.tasks.Tasks } fails { GhError } {
+    let out = Vec.new<Environment>()
+    let page: u64 = 1
+    while page <= 20 {
+        let dto: EnvironmentsDto = parse(get("repos/$repo/environments?per_page=100&page=$page")?)?
+        for e in dto.environments { out.push(to_environment(e)) }
+        if dto.environments.len() < 100 { break }
+        page += 1
+    }
+    out
+}
+
+pub fn list_secrets(repo: str, env: str) -> Vec<Secret> needs { std.sys.Process, std.tasks.Tasks } fails { GhError } {
+    let base = target_path(repo, env)
+    let out = Vec.new<Secret>()
+    let page: u64 = 1
+    while page <= 20 {
+        let dto: SecretsDto = parse(get("$base/secrets?per_page=100&page=$page")?)?
+        for s in dto.secrets {
+            out.push(Secret { name: clean(s.name), created: s.created_at.clone(), updated: s.updated_at.clone() })
+        }
+        if dto.secrets.len() < 100 { break }
+        page += 1
+    }
+    out
+}
+
+pub fn list_variables(repo: str, env: str) -> Vec<Variable> needs { std.sys.Process, std.tasks.Tasks } fails { GhError } {
+    let base = target_path(repo, env)
+    let out = Vec.new<Variable>()
+    let page: u64 = 1
+    // GitHub caps a page of variables at 30.
+    while page <= 40 {
+        let dto: VariablesDto = parse(get("$base/variables?per_page=30&page=$page")?)?
+        for v in dto.variables {
+            out.push(Variable {
+                name: clean(v.name),
+                value: v.value.clone(),
+                created: v.created_at.clone(),
+                updated: v.updated_at.clone(),
+            })
+        }
+        if dto.variables.len() < 30 { break }
+        page += 1
+    }
+    out
+}
+
+/// Creates or updates a secret. `gh` encrypts it with the target's public key before sending.
+pub fn set_secret(repo: str, env: str, name: str, value: str) -> () needs { std.sys.Process } fails { GhError } {
+    let args: Vec<str> = ["secret", "set", name.clone(), "--repo", repo.clone()]
+    if !env.is_empty() { args.push("--env=$env") }
+    let _ = gh(move args, value)?
+}
+
+pub fn delete_secret(repo: str, env: str, name: str) -> () needs { std.sys.Process } fails { GhError } {
+    let base = target_path(repo, env)
+    send_request("DELETE", "$base/secrets/${encoded(name)}", "")?
+}
+
+pub fn set_variable(repo: str, env: str, name: str, value: str, exists: bool) -> () needs { std.sys.Process } fails { GhError } {
+    let base = target_path(repo, env)
+    let body = std.json.encode(VariableBody { name: name.clone(), value: value.clone() })
+    if exists {
+        send_request("PATCH", "$base/variables/${encoded(name)}", body)?
+    } else {
+        send_request("POST", "$base/variables", body)?
+    }
+}
+
+pub fn delete_variable(repo: str, env: str, name: str) -> () needs { std.sys.Process } fails { GhError } {
+    let base = target_path(repo, env)
+    send_request("DELETE", "$base/variables/${encoded(name)}", "")?
+}
+
+pub fn create_environment(repo: str, name: str) -> () needs { std.sys.Process } fails { GhError } {
+    send_request("PUT", "repos/$repo/environments/${encoded(name)}", "")?
+}
+
+pub fn delete_environment(repo: str, name: str) -> () needs { std.sys.Process } fails { GhError } {
+    send_request("DELETE", "repos/$repo/environments/${encoded(name)}", "")?
+}

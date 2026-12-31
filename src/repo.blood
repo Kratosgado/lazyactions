@@ -1,0 +1,43 @@
+namespace lazyactions
+
+/// Why startup could not find a GitHub repository.
+pub struct RepoError {
+    pub message: str
+}
+
+/// `owner/name` from a github.com remote URL (SSH, HTTPS or HTTP, `.git` optional).
+pub fn parse_github_url(url: str) -> str fails { RepoError } {
+    let prefixes: Vec<str> = ["git@github.com:", "ssh://git@github.com/", "https://github.com/", "http://github.com/"]
+    for p in prefixes {
+        if !url.starts_with(p) { continue }
+        let path: str = url[p.len()..url.len()].clone()
+        if path.ends_with(".git") { path = path[0..path.len() - 4].clone() }
+        let parts = path.split("/")
+        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+            fail RepoError { message: "invalid GitHub URL: $url" }
+        }
+        return path
+    }
+    fail RepoError { message: "not a GitHub repository: $url" }
+}
+
+fn git(dir: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { RepoError } {
+    let cmd = std.sys.command("git")
+    let full: Vec<str> = ["-C", dir.clone()]
+    for a in args { full.push(a.clone()) }
+    cmd.args = full
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        _ => fail RepoError { message: "cannot run git: is it installed?" }
+    }
+    if out.status != std.sys.Exit.Code(0) { fail RepoError { message: out.stderr.trim().clone() } }
+    out.stdout.trim().clone()
+}
+
+/// The `owner/name` of the `origin` remote of the repository containing `dir`.
+pub fn detect_repo(dir: str) -> str needs { std.sys.Process } fails { RepoError } {
+    let a: Vec<str> = ["rev-parse", "--git-dir"]
+    try { let _ = git(dir, move a)? } catch { _ => fail RepoError { message: "not a git repository: $dir" } }
+    let b: Vec<str> = ["remote", "get-url", "origin"]
+    let url = try { git(dir, move b)? } catch { _ => fail RepoError { message: "no 'origin' remote" } }
+    parse_github_url(url)?
+}

@@ -1,0 +1,687 @@
+namespace lazyactions
+
+// The screen is built as plain lines of coloured spans, so it can be tested without a terminal.
+// Colours are as in `theme.blood`.
+
+pub struct Span {
+    pub text: str
+    pub fg: u32 = 0
+    pub bg: u32 = 0
+    pub bold: bool = false
+    pub underline: bool = false
+    pub reverse: bool = false
+}
+
+pub struct Line {
+    pub spans: Vec<Span>
+}
+
+fn blank() -> Line { Line { spans: [] } }
+
+fn plain(move text: str) -> Line {
+    Line { spans: [Span { text }] }
+}
+
+fn colored(move text: str, fg: u32) -> Line {
+    Line { spans: [Span { text, fg }] }
+}
+
+pub fn Line.text(l: Line) -> str {
+    let out = ""
+    for s in l.spans { out.push(s.text) }
+    out
+}
+
+fn Line.add(mut l: Line, move text: str, fg: u32) {
+    l.spans.push(Span { text, fg })
+}
+
+/// `line` cut or padded to exactly `w` columns.
+fn fit(line: Line, w: u64) -> Line {
+    let out = blank()
+    let used: u64 = 0
+    for s in line.spans {
+        let n = width(s.text)
+        if used + n <= w {
+            out.spans.push(s.clone())
+            used += n
+        } else {
+            let text = truncate(s.text, w - used)
+            used += width(text)
+            out.spans.push(Span { text, fg: s.fg, bg: s.bg, bold: s.bold, underline: s.underline, reverse: s.reverse })
+            break
+        }
+    }
+    if used < w { out.spans.push(Span { text: repeat(" ", w - used) }) }
+    out
+}
+
+fn append(mut to: Line, from: Line) {
+    for s in from.spans { to.spans.push(s.clone()) }
+}
+
+pub fn status_icon(status: str, conclusion: str) -> Span {
+    let (text, fg): (str, u32) = if status == "in_progress" {
+        ("●", YELLOW)
+    } else if status == "queued" || status == "waiting" || status == "pending" {
+        ("○", GRAY)
+    } else if conclusion == "success" {
+        ("✓", GREEN)
+    } else if conclusion == "failure" {
+        ("✗", RED)
+    } else if conclusion == "cancelled" {
+        ("⊘", LIGHT_YELLOW)
+    } else {
+        (" ", 0)
+    }
+    Span { text, fg }
+}
+
+fn styled(move text: str, pen: Pen) -> Span {
+    Span { text, fg: pen.color, bold: pen.bold, underline: pen.underline, reverse: pen.reverse }
+}
+
+fn title_spans(theme: Theme, move text: str, focused: bool) -> Line {
+    Line { spans: [styled(" $text ", if focused { theme.active } else { theme.inactive })] }
+}
+
+/// The corners and edges: top left, top right, bottom left, bottom right, across, down.
+fn border_chars(style: BorderStyle) -> Vec<str> {
+    match style {
+        .Rounded => ["╭", "╮", "╰", "╯", "─", "│"],
+        .Single => ["┌", "┐", "└", "┘", "─", "│"],
+        .Double => ["╔", "╗", "╚", "╝", "═", "║"],
+        .Thick => ["┏", "┓", "┗", "┛", "━", "┃"],
+        .Hidden => [" ", " ", " ", " ", " ", " "],
+    }
+}
+
+/// A bordered panel of exactly `w` by `h` cells.
+fn frame(theme: Theme, w: u64, h: u64, title: Line, focused: bool, body: Vec<Line>) -> Vec<Line> {
+    let out = Vec.new<Line>()
+    if h == 0 { return out }
+    if w < 2 || h < 2 {
+        for i in 0..h { out.push(fit(blank(), w)) }
+        return out
+    }
+    let pen = if focused { theme.active } else { theme.inactive }
+    let chars = border_chars(theme.border)
+    let inner = w - 2
+    let head = fit(title, std.num.min(width(title.text()), inner))
+    let used = width(head.text())
+    // lazygit puts the title at the left, one edge in.
+    let left = if inner > used { 1u64 } else { 0 }
+    let top: Line = Line { spans: [styled("${chars[0]}${repeat(chars[4], left)}", pen)] }
+    append(mut top, head)
+    top.spans.push(styled("${repeat(chars[4], inner - used - left)}${chars[1]}", pen))
+    out.push(move top)
+    for i in 0..h - 2 {
+        let line: Line = Line { spans: [styled(chars[5].clone(), pen)] }
+        if i < body.len() { append(mut line, fit(body[i], inner)) } else { append(mut line, fit(blank(), inner)) }
+        line.spans.push(styled(chars[5].clone(), pen))
+        out.push(move line)
+    }
+    out.push(Line { spans: [styled("${chars[2]}${repeat(chars[4], inner)}${chars[3]}", pen)] })
+    out
+}
+
+/// A row of a list `w` columns wide; the selected one is highlighted across all of it.
+fn list_item(theme: Theme, move label: Line, w: u64, selected: bool, focused: bool) -> Line {
+    let row = plain(" ")
+    append(mut row, label)
+    let line = fit(row, w)
+    let pen = if !selected { theme.text } else if focused { theme.selected } else { theme.inactive_selected }
+    let out = blank()
+    for s in line.spans {
+        let fg = if s.fg == 0 { theme.text.color } else { s.fg }
+        let span: Span = s.clone()
+        span.fg = fg
+        if selected {
+            // In `selectedLineBgColor` the colour is the background.
+            span.bg = pen.color
+            span.bold = pen.bold
+            span.underline = pen.underline
+            span.reverse = pen.reverse
+        }
+        out.spans.push(move span)
+    }
+    out
+}
+
+pub fn left_width(cols: u64) -> u64 {
+    std.num.min(std.num.max(cols * 30 / 100, 20u64), cols)
+}
+
+fn label_of(s: State, pane: Pane, index: u64) -> Line {
+    match pane {
+        .Workflows => plain(s.workflows.all[s.workflows.shown[index]].name.clone()),
+        .Runs => {
+            let r = s.runs.all[s.runs.shown[index]]
+            let line = Line { spans: [status_icon(r.status, r.conclusion)] }
+            line.add(" #${r.number} ${r.event} ${r.branch}", 0)
+            line
+        }
+        .Jobs => {
+            let j = s.jobs.all[s.jobs.shown[index]]
+            let line = Line { spans: [status_icon(j.status, j.conclusion)] }
+            line.add(" ${j.name}", 0)
+            line
+        }
+        .Targets => {
+            let env = s.targets.all[s.targets.shown[index]].env
+            plain(if env.is_empty() { "Repository" } else { "env: $env" })
+        }
+        .Secrets => plain(s.secrets.all[s.secrets.shown[index]].name.clone()),
+        .Variables => plain(s.variables.all[s.variables.shown[index]].name.clone()),
+        .Environments => plain(s.environments.all[s.environments.shown[index]].name.clone()),
+    }
+}
+
+fn pane_name(pane: Pane) -> str {
+    match pane {
+        .Workflows => "Workflows",
+        .Runs => "Runs",
+        .Jobs => "Jobs",
+        .Targets => "Scope",
+        .Secrets => "Secrets",
+        .Variables => "Variables",
+        .Environments => "Environments",
+    }
+}
+
+fn pane_window(mut s: State, pane: Pane, h: u64) -> (u64, u64, u64) {
+    let (len, sel, offset) = match pane {
+        .Workflows => { s.workflows.set_height(h); (s.workflows.len(), s.workflows.sel, s.workflows.offset) }
+        .Runs => { s.runs.set_height(h); (s.runs.len(), s.runs.sel, s.runs.offset) }
+        .Jobs => { s.jobs.set_height(h); (s.jobs.len(), s.jobs.sel, s.jobs.offset) }
+        .Targets => { s.targets.set_height(h); (s.targets.len(), s.targets.sel, s.targets.offset) }
+        .Secrets => { s.secrets.set_height(h); (s.secrets.len(), s.secrets.sel, s.secrets.offset) }
+        .Variables => { s.variables.set_height(h); (s.variables.len(), s.variables.sel, s.variables.offset) }
+        .Environments => { s.environments.set_height(h); (s.environments.len(), s.environments.sel, s.environments.offset) }
+    }
+    (len, sel, offset)
+}
+
+/// A side panel listing `pane`, with its top border on screen row `y`.
+fn side_panel(mut s: State, pane: Pane, y: u64, w: u64, h: u64) -> Vec<Line> {
+    let rows = if h > 2 { h - 2 } else { 0 }
+    let (len, sel, offset) = pane_window(mut s, pane, rows)
+    let focused = s.pane == pane
+    for i in 0..h {
+        s.hits.push(Hit { x: 0, y: y + i, w, target: .Panel(pane) })
+    }
+    let body = Vec.new<Line>()
+    if len == 0 {
+        let empty: str = if s.pending > 0 {
+            "  Loading..."
+        } else if pane == .Runs {
+            "  Select workflow"
+        } else if pane == .Jobs {
+            "  Select a run"
+        } else {
+            "  Nothing here"
+        }
+        body.push(plain(move empty))
+    } else {
+        let i = offset
+        while i < len && i - offset < rows {
+            s.hits.push(Hit { x: 0, y: y + 1 + (i - offset), w, target: .Row { pane, index: i } })
+            body.push(list_item(s.theme, label_of(s, pane, i), if w > 2 { w - 2 } else { 0 }, i == sel, focused))
+            i += 1
+        }
+    }
+    let name = pane_name(pane)
+    if pane == .Workflows && s.pending > 0 {
+        name.push(" ")
+        name.push(tui.kit.spinner_glyph(s.polled_at / 100_000_000))
+    }
+    frame(s.theme, w, h, title_spans(s.theme, move name, focused), focused, body)
+}
+
+fn rule() -> Line { plain("  ${repeat("─", 30)}") }
+
+fn heading(text: str) -> Vec<Line> {
+    [plain("  $text"), rule()]
+}
+
+fn field(label: str, value: str) -> Line { plain("  $label $value") }
+
+fn info_lines(s: State, w: u64) -> Vec<Line> {
+    let out = Vec.new<Line>()
+    match s.pane {
+        .Workflows => {
+            let .Some(x) = s.workflows.current() else { return [plain("  Select a workflow")] }
+            out = heading("Workflow Information")
+            out.push(field("Name: ", x.name))
+            out.push(field("Path: ", x.path))
+            out.push(field("State:", x.state))
+        }
+        .Runs => {
+            let .Some(x) = s.runs.current() else { return [plain("  Select a run")] }
+            out = heading("Run Information")
+            out.push(field("Run:    ", "#${x.number}"))
+            let status = plain("  Status:  ")
+            status.spans.push(status_icon(x.status, x.conclusion))
+            status.add(" ${x.status}", 0)
+            out.push(move status)
+            if !x.conclusion.is_empty() { out.push(field("Result: ", x.conclusion)) }
+            out.push(field("Branch: ", x.branch))
+            out.push(field("Event:  ", x.event))
+            out.push(field("Actor:  ", x.actor))
+            out.push(field("Created:", pretty_time(x.created)))
+            out.push(blank())
+            out.push(field("URL:", truncate(x.url, if w > 8 { w - 8 } else { 1 })))
+        }
+        .Jobs => {
+            let .Some(x) = s.jobs.current() else { return [plain("  Select a job")] }
+            out = heading("Job Information")
+            out.push(field("Name:  ", x.name))
+            out.push(field("Status:", x.status))
+            if !x.conclusion.is_empty() { out.push(field("Result:", x.conclusion)) }
+            if x.steps.len() > 0 {
+                out.push(blank())
+                out.push(plain("  Steps:"))
+                for step in x.steps {
+                    let line = plain("    ")
+                    line.spans.push(status_icon(step.status, step.conclusion))
+                    line.add(" ${step.name}", 0)
+                    out.push(move line)
+                }
+            }
+        }
+        .Targets | .Secrets if s.section == .Secrets => {
+            out = heading("Secret")
+            out.push(field("Scope:  ", s.env_label()))
+            let .Some(x) = s.secrets.current() else {
+                out.push(plain("  No secrets. Press n to add one."))
+                return out
+            }
+            out.push(field("Name:   ", x.name))
+            out.push(field("Created:", pretty_time(x.created)))
+            out.push(field("Updated:", pretty_time(x.updated)))
+            out.push(blank())
+            out.push(colored("  GitHub never returns secret values.", GRAY))
+        }
+        .Targets | .Variables => {
+            out = heading("Variable")
+            out.push(field("Scope:  ", s.env_label()))
+            let .Some(x) = s.variables.current() else {
+                out.push(plain("  No variables. Press n to add one."))
+                return out
+            }
+            out.push(field("Name:   ", x.name))
+            out.push(field("Created:", pretty_time(x.created)))
+            out.push(field("Updated:", pretty_time(x.updated)))
+            out.push(blank())
+            out.push(plain("  Value:"))
+            for l in x.value.split("\n") {
+                for piece in wrap(clean(l), if w > 4 { w - 4 } else { 1 }) { out.push(plain("    $piece")) }
+            }
+        }
+        .Secrets => (),
+        .Environments => {
+            let .Some(x) = s.environments.current() else {
+                return [plain("  No environments. Press n to add one.")]
+            }
+            out = heading("Environment")
+            out.push(field("Name:    ", clean(x.name)))
+            out.push(field("Created: ", pretty_time(x.created)))
+            out.push(field("Updated: ", pretty_time(x.updated)))
+            out.push(field("Deploys: ", x.branch_policy))
+            out.push(field("Wait:    ", "${x.wait_minutes} minutes"))
+            out.push(field("Self-review:", if x.prevent_self_review { "prevented" } else { "allowed" }))
+            out.push(blank())
+            out.push(plain(if x.reviewers.len() == 0 { "  No required reviewers" } else { "  Required reviewers:" }))
+            for r in x.reviewers { out.push(plain("    ${r.name} (${r.kind})")) }
+            out.push(blank())
+            out.push(colored("  Enter shows its secrets.", GRAY))
+        }
+    }
+    out
+}
+
+fn State.env_label(s: State) -> str {
+    let env = s.env()
+    if env.is_empty() { "repository" } else { "environment ${clean(env)}" }
+}
+
+fn log_message(state: LogState) -> str {
+    match state {
+        .Empty => "No logs available",
+        .Queued => "Job is queued. Logs will be available when it starts.",
+        .Running => "Job is running. Logs will be available when it completes.",
+        .Loading => "Loading logs...",
+        .Loaded => "",
+        .Failed => "Failed to load logs",
+    }
+}
+
+fn log_line(row: LogRow) -> Line {
+    let line = plain("  ")
+    if !row.time.is_empty() { line.add("${row.time} ", CYAN) }
+    let base: u32 = match row.kind {
+        .Plain => 0,
+        .Error => RED,
+        .Warning => YELLOW,
+        .Notice => CYAN,
+        .Group => GREEN,
+        .EndGroup => GRAY,
+    }
+    if row.kind != .Plain {
+        line.spans.push(Span { text: row.text.clone(), fg: base, bold: row.kind == .Error || row.kind == .Group })
+        return line
+    }
+    for p in keyword_pieces(row.text) {
+        let fg: u32 = match p.class {
+            .Other => 0,
+            .Bad => LIGHT_RED,
+            .Warn => LIGHT_YELLOW,
+            .Good => LIGHT_GREEN,
+        }
+        line.add(p.text.clone(), fg)
+    }
+    line
+}
+
+/// The visible window of the log, `h` rows of `w` columns.
+fn log_window(mut s: State, w: u64, h: u64) -> Vec<Line> {
+    s.log_height = h
+    if s.log_state != .Loaded { return [plain("  ${log_message(s.log_state)}")] }
+    let text_width = if w > 3 { w - 2 } else { 1 }
+    if s.rows_width != text_width {
+        s.rows = log_rows(s.log, s.step, text_width)
+        s.rows_width = text_width
+    }
+    let max = if s.rows.len() > h { s.rows.len() - h } else { 0 }
+    if s.follow || s.log_top > max { s.log_top = max }
+    let out = Vec.new<Line>()
+    let i = s.log_top
+    while i < s.rows.len() && i - s.log_top < h {
+        out.push(log_line(s.rows[i]))
+        i += 1
+    }
+    if out.len() == 0 { out.push(plain("  No logs available")) }
+    out
+}
+
+fn step_icon(job: Option<Job>, name: str) -> Span {
+    if job is .Some(j) {
+        for s in j.steps {
+            if s.name == name { return status_icon(s.status, s.conclusion) }
+        }
+    }
+    Span { text: " " }
+}
+
+/// The Logs tab: the step list, then the log. `x` and `y` locate its first body cell.
+fn logs_lines(mut s: State, x: u64, y: u64, w: u64, h: u64) -> Vec<Line> {
+    let out = Vec.new<Line>()
+    let job = s.jobs.current()
+    if job is .Some(j) { out = heading("Logs: ${j.name}") }
+    let steps = s.log.steps.len()
+    if steps > 0 {
+        out.push(plain(if s.step_focused { "  Steps: (↑/↓ select, Enter focus logs)" } else { "  Steps: (Esc back to steps)" }))
+        out.push(blank())
+        // The list takes at most a third of the panel, scrolled to keep the selection in view.
+        let room = std.num.max(h / 3, 3u64)
+        let selected = (s.step + 1).to_u64()
+        let first = if selected >= room { selected + 1 - room } else { 0 }
+        let i = first
+        while i < steps + 1 && i - first < room {
+            let index = i.to_i64() - 1
+            let label = blank()
+            if index < 0 {
+                label.add("All logs", 0)
+            } else {
+                let name = s.log.steps[index.to_u64()].name
+                label.spans.push(step_icon(job, name))
+                label.add(" $name", 0)
+            }
+            s.hits.push(Hit { x, y: y + out.len(), w, target: .Step(index) })
+            let line = plain("  ")
+            append(mut line, list_item(s.theme, move label, if w > 2 { w - 2 } else { 0 }, index == s.step, s.step_focused && s.pane == .Jobs))
+            out.push(move line)
+            i += 1
+        }
+        out.push(blank())
+        out.push(rule())
+    }
+    let left = if h > out.len() { h - out.len() } else { 1 }
+    for l in log_window(mut s, w, left) { out.push(l.clone()) }
+    out
+}
+
+fn detail_panel(mut s: State, x: u64, y: u64, w: u64, h: u64) -> Vec<Line> {
+    let inner_w = if w > 2 { w - 2 } else { 0 }
+    let inner_h = if h > 2 { h - 2 } else { 0 }
+    if s.section != .Actions {
+        let body = info_lines(s, inner_w)
+        return frame(s.theme, w, h, plain(" Details "), false, body)
+    }
+    let title = plain(" [1]")
+    title.spans.push(if s.tab == .Info { styled(" Info ", s.theme.active) } else { Span { text: " Info " } })
+    title.add(" [2]", 0)
+    title.spans.push(if s.tab == .Logs { styled(" Logs ", s.theme.active) } else { Span { text: " Logs " } })
+    title.add(" ", 0)
+    // The title starts after the corner and one edge: "[1] Info " then "[2] Logs ".
+    let start = x + 2
+    s.hits.push(Hit { x: start + 1, y, w: 9, target: .Tab(.Info) })
+    s.hits.push(Hit { x: start + 11, y, w: 9, target: .Tab(.Logs) })
+    let body = if s.tab == .Info { info_lines(s, inner_w) } else { logs_lines(mut s, x + 1, y + 1, inner_w, inner_h) }
+    frame(s.theme, w, h, title, false, body)
+}
+
+fn header(mut s: State) -> Line {
+    let line = blank()
+    let x: u64 = 0
+    let sections: Vec<Section> = [.Actions, .Secrets, .Variables, .Environments]
+    for section in sections {
+        let name: str = match section {
+            .Actions => " [A]ctions ",
+            .Secrets => " [S]ecrets ",
+            .Variables => " [V]ariables ",
+            .Environments => " [E]nvironments ",
+        }
+        s.hits.push(Hit { x, y: 0, w: width(name), target: .Section(section) })
+        x += width(name)
+        if section == s.section {
+            line.spans.push(styled(move name, s.theme.active))
+        } else {
+            line.spans.push(Span { text: name })
+        }
+    }
+    line.add("  ${s.repo}", CYAN)
+    line
+}
+
+fn hints(s: State) -> str {
+    let action: str = if s.section == .Actions {
+        match s.pane {
+            .Workflows => "[t]rigger [y]ank [/]filter",
+            .Runs => "[c]ancel [r]erun [R]erun-failed [y]ank",
+            _ => if s.tab == .Logs && s.log.steps.len() > 0 {
+                if s.step_focused { "[↑/↓]step [Enter]logs [L]fullscreen" } else { "[↑/↓]scroll [Esc]steps [L]fullscreen" }
+            } else {
+                "[L]fullscreen [y]ank"
+            },
+        }
+    } else if s.section == .Secrets {
+        "[n]ew [e]dit [d]elete [y]ank name [/]filter"
+    } else if s.section == .Variables {
+        "[n]ew [e]dit [d]elete [y]ank value [/]filter"
+    } else {
+        "[n]ew [d]elete [y]ank URL [Enter]secrets [/]filter"
+    }
+    let nav: str = if s.section == .Actions { "[j/k]panel [↑/↓]list [w/s]job" } else { "[j/k]panel [↑/↓]list" }
+    let tabs: str = if s.section == .Actions { " [1]info [2]logs" } else { "" }
+    "$nav $action$tabs [?]help [q]uit"
+}
+
+fn status_bar(s: State) -> Line {
+    let text: str = ""
+    let pen = s.theme.options
+    if s.filtering {
+        text = "Filter: ${s.filter_text}█"
+        pen = s.theme.searching
+    } else if !s.flash.is_empty() {
+        text = clean(s.flash)
+    } else if !s.error.is_empty() {
+        text = "Error: ${s.error} [Esc]retry"
+        pen = Pen { color: RED }
+    } else {
+        text = hints(s)
+    }
+    fit(Line { spans: [styled(truncate(text, s.cols), pen)] }, s.cols)
+}
+
+/// `body` in a box in the middle of a `w` by `h` screen.
+fn popup(w: u64, h: u64, color: u32, body: Vec<Line>) -> Vec<Line> {
+    let widest: u64 = 36
+    for l in body { widest = std.num.max(widest, width(l.text())) }
+    let inner = std.num.min(widest + 4, if w > 2 { w - 2 } else { 0 })
+    let boxed = Vec.new<Line>()
+    boxed.push(colored("╭${repeat("─", inner)}╮", color))
+    for l in body {
+        let line = colored("│", color)
+        let padded = plain("  ")
+        append(mut padded, l)
+        append(mut line, fit(padded, inner))
+        line.add("│", color)
+        boxed.push(move line)
+    }
+    boxed.push(colored("╰${repeat("─", inner)}╯", color))
+    let top = if h > boxed.len() { (h - boxed.len()) / 2 } else { 0 }
+    let left = if w > inner + 2 { (w - inner - 2) / 2 } else { 0 }
+    let out = Vec.new<Line>()
+    for i in 0..top { out.push(blank()) }
+    for b in boxed {
+        let line = plain(repeat(" ", left))
+        append(mut line, b)
+        out.push(move line)
+    }
+    out
+}
+
+fn help_lines() -> Vec<Line> {
+    let rows: Vec<str> = [
+        "Sections      A actions   S secrets   V variables   E environments",
+        "",
+        "j / k         Next / previous panel",
+        "↑ / ↓         Move in list, pick a step, or scroll logs",
+        "w / s         Previous / next job",
+        "h l ← →       Previous / next pane (also Tab, Shift+Tab)",
+        "",
+        "t             Trigger workflow on the default branch",
+        "c             Cancel run",
+        "r / R         Rerun workflow / failed jobs only",
+        "y             Copy URL, secret name or variable value",
+        "n / e / d     New / edit / delete secret, variable, environment",
+        "",
+        "1 / 2         Info / Logs tab",
+        "Enter / Esc   Focus log / back to steps",
+        "PgUp PgDn     Page through logs",
+        "/             Filter",
+        "L             Full-screen log",
+        "Ctrl+r        Refresh",
+        "? / q         Toggle help / quit",
+    ]
+    let out = Vec.new<Line>()
+    for r in rows { out.push(plain(r.clone())) }
+    out
+}
+
+/// The last `w` columns of what is being typed, with a cursor when it has the focus.
+fn input_text(value: str, focused: bool, masked: bool, w: u64) -> str {
+    let shown: str = if masked {
+        let n: u64 = 0
+        for c in value.chars() { n += 1 }
+        repeat("•", n)
+    } else {
+        clean(value.replace("\n", "⏎"))
+    }
+    while width(shown) > w && !shown.is_empty() {
+        let at: u64 = 1
+        while at < shown.len() && !shown.is_char_boundary(at) { at += 1 }
+        shown = shown[at..shown.len()].clone()
+    }
+    if focused { shown.push("█") }
+    shown
+}
+
+fn form_lines(f: Form, w: u64) -> Vec<Line> {
+    let title: str = match f.kind {
+        .NewSecret => "New secret",
+        .EditSecret => "Update secret",
+        .NewVariable => "New variable",
+        .EditVariable => "Update variable",
+        .NewEnvironment => "New environment",
+    }
+    let room = if w > 24 { w - 24 } else { 8 }
+    let out: Vec<Line> = [Line { spans: [Span { text: title, bold: true }] }]
+    if f.kind != .NewEnvironment {
+        out.push(plain(if f.env.is_empty() { "in the repository" } else { "in environment ${clean(f.env)}" }))
+    }
+    out.push(blank())
+    out.push(plain("Name:  ${input_text(f.name, f.field == 0, false, room)}"))
+    if f.kind != .NewEnvironment {
+        let secret = f.kind == .NewSecret || f.kind == .EditSecret
+        out.push(plain("Value: ${input_text(f.value, f.field == 1, secret, room)}"))
+    }
+    out.push(blank())
+    if !f.problem.is_empty() { out.push(colored(f.problem.clone(), RED)) }
+    out.push(colored("Enter save  Tab field  Ctrl+u clear  Esc cancel", GRAY))
+    out
+}
+
+/// Builds the whole screen and records what each clickable cell does.
+pub fn State.screen(mut s: State, cols: u64, height: u64) -> Vec<Line> {
+    s.cols = cols
+    s.height = height
+    s.hits.clear()
+    if height == 0 || cols == 0 { return [] }
+    if s.form is .Some(f) { return popup(cols, height, YELLOW, form_lines(f, cols)) }
+    if s.confirm is .Some(c) {
+        let body: Vec<Line> = [
+            Line { spans: [Span { text: clean(c.message), bold: true }] },
+            blank(),
+            plain("[y] Yes  [n] No"),
+        ]
+        return popup(cols, height, YELLOW, body)
+    }
+    if s.help { return popup(cols, height, CYAN, help_lines()) }
+    if s.fullscreen {
+        let body = log_window(mut s, if cols > 2 { cols - 2 } else { 0 }, if height > 3 { height - 3 } else { 1 })
+        let out = frame(s.theme, cols, if height > 1 { height - 1 } else { 1 }, title_spans(s.theme, "Logs (fullscreen)", true), true, body)
+        out.push(status_bar(s))
+        return out
+    }
+
+    let bar = header(mut s)
+    let out: Vec<Line> = [fit(bar, cols)]
+    let total = if height > 2 { height - 2 } else { 0 }
+    let lw = left_width(cols)
+    let left = Vec.new<Line>()
+    let panes: Vec<Pane> = match s.section {
+        .Actions => [.Workflows, .Runs, .Jobs],
+        .Secrets => [.Targets, .Secrets],
+        .Variables => [.Targets, .Variables],
+        .Environments => [.Environments],
+    }
+    let share = total / 3
+    let y: u64 = 1
+    for i in 0..panes.len() {
+        // Every panel but the last gets a third; the last takes what is left.
+        let h = if i + 1 == panes.len() { total - (y - 1) } else { share }
+        for l in side_panel(mut s, panes[i], y, lw, h) { left.push(l.clone()) }
+        y += h
+    }
+    let right = detail_panel(mut s, lw, 1, cols - lw, total)
+    for i in 0..total {
+        let line = blank()
+        if i < left.len() { append(mut line, left[i]) }
+        if i < right.len() { append(mut line, right[i]) }
+        out.push(move line)
+    }
+    out.push(status_bar(s))
+    out
+}

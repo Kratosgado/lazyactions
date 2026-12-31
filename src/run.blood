@@ -1,0 +1,226 @@
+namespace lazyactions
+
+// Background tasks do all the I/O; the UI thread only reads and changes `State`.
+
+/// Puts `text` on the system clipboard with whichever tool is there.
+fn copy_to_clipboard(text: str) -> bool needs { std.sys.Process } {
+    let tools: Vec<str> = ["wl-copy", "xclip", "pbcopy"]
+    for tool in tools {
+        let cmd = std.sys.command(tool.clone())
+        if tool == "xclip" {
+            let args: Vec<str> = ["-selection", "clipboard"]
+            cmd.args = args
+        }
+        // These tools stay alive to serve the clipboard, so their output must not be captured.
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        let ok = try {
+            let child = std.sys.spawn_stdin(cmd)?
+            try { child.write_all(std.bytes.of_str(text))? } catch { _ => () }
+            let out = std.sys.PipeChild.close(move child)?
+            out.status == std.sys.Exit.Code(0)
+        } catch {
+            _ => false
+        }
+        if ok { return true }
+    }
+    false
+}
+
+fn perform(repo: str, request: Request) -> Reply needs { std.sys.Process, std.tasks.Tasks } fails { GhError } {
+    match request {
+        .Branch => .Branch(default_branch(repo)?),
+        .Workflows => .Workflows(list_workflows(repo)?),
+        .Runs { workflow } => .Runs { workflow, items: list_runs(repo, workflow)? },
+        .Jobs { run } => .Jobs { run, items: list_jobs(repo, run)? },
+        .Logs { job } => {
+            let res = try job_logs(repo, job)
+            match move res {
+                .Ok(text) => .Logs { job, text: sanitize_logs(text) },
+                .Err(_) => .LogsFailed(job),
+            }
+        }
+        .Cancel { run } => { cancel_run(repo, run)?; .Done { note: "Run cancelled", reload: .Runs } }
+        .Rerun { run } => { rerun(repo, run)?; .Done { note: "Rerun triggered", reload: .Runs } }
+        .RerunFailed { run } => {
+            rerun_failed(repo, run)?
+            .Done { note: "Rerun failed jobs triggered", reload: .Runs }
+        }
+        .Trigger { workflow, name, branch } => {
+            dispatch(repo, workflow, branch)?
+            .Done { note: "Workflow triggered: $name on $branch", reload: .Runs }
+        }
+        .Environments => .Environments(list_environments(repo)?),
+        .Secrets { env } => .Secrets { env: env.clone(), items: list_secrets(repo, env)? },
+        .Variables { env } => .Variables { env: env.clone(), items: list_variables(repo, env)? },
+        .SetSecret { env, name, value } => {
+            set_secret(repo, env, name, value)?
+            .Done { note: "Secret $name saved", reload: .Secrets(env.clone()) }
+        }
+        .DeleteSecret { env, name } => {
+            delete_secret(repo, env, name)?
+            .Done { note: "Secret $name deleted", reload: .Secrets(env.clone()) }
+        }
+        .SetVariable { env, name, value, exists } => {
+            set_variable(repo, env, name, value, exists)?
+            .Done { note: "Variable $name saved", reload: .Variables(env.clone()) }
+        }
+        .DeleteVariable { env, name } => {
+            delete_variable(repo, env, name)?
+            .Done { note: "Variable $name deleted", reload: .Variables(env.clone()) }
+        }
+        .CreateEnvironment { name } => {
+            create_environment(repo, name)?
+            .Done { note: "Environment $name created", reload: .Environments }
+        }
+        .DeleteEnvironment { name } => {
+            delete_environment(repo, name)?
+            .Done { note: "Environment $name deleted", reload: .Environments }
+        }
+        // Handled by `handle`.
+        .Copy { text } => .Copied { text: text.clone(), ok: false },
+    }
+}
+
+pub fn handle(repo: str, request: Request) -> Reply needs { std.sys.Process, std.tasks.Tasks } {
+    if request is .Copy { text } {
+        return .Copied { text: text.clone(), ok: copy_to_clipboard(text) }
+    }
+    try { perform(repo, request)? } catch { e => .Failed(e.message.clone()) }
+}
+
+fn worker(
+    repo: str,
+    requests: std.sync.Channel<Request>,
+    inbox: std.sync.Channel<Reply>,
+    waker: terminal.Waker,
+) needs { std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys } {
+    while true {
+        let request = try { requests.recv()? } catch { _ => return }
+        let reply = handle(repo, request)
+        let _ = inbox.send(move reply)
+        waker.wake()
+    }
+}
+
+fn hand_off(mut s: State, requests: std.sync.Channel<Request>) {
+    if s.outbox.is_empty() { return }
+    for r in std.mem.take(mut s.outbox) { let _ = requests.send(r.clone()) }
+}
+
+fn color(c: u32) -> ui.tokens.PackedColor {
+    if c == 0 {
+        ui.tokens.PackedColor.default()
+    } else if c >= ANSI {
+        ui.tokens.PackedColor.ansi((c - ANSI).to_u8())
+    } else {
+        ui.tokens.PackedColor.hex(c - SET)
+    }
+}
+
+pub fn draw(mut s: State, mut v: tui.View<Reply>) {
+    let lines = s.screen(v.cols.to_u64(), v.height().to_u64())
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        for line in lines {
+            v.rich(.{}) { mut v =>
+                for span in line.spans {
+                    v.span(span.text, tui.Style {
+                        foreground: color(span.fg),
+                        background: color(span.bg),
+                        bold: span.bold,
+                        underline: span.underline,
+                        reverse: span.reverse,
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn on_event(mut s: State, ev: terminal.Event, raw: [u8]) -> tui.Action {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            if s.key(code, mods) { return .Quit }
+        }
+        .Mouse { kind, button, col, row, .. } => {
+            if kind == terminal.MOUSE_PRESS && button == 0 {
+                s.click(col.to_u64(), row.to_u64())
+            } else if kind == terminal.MOUSE_SCROLL_UP {
+                s.wheel(col.to_u64(), true)
+            } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                s.wheel(col.to_u64(), false)
+            } else {
+                return .None
+            }
+        }
+        .Paste { span } => {
+            let from = span.off.to_u64()
+            let to = from + span.len.to_u64()
+            if to <= raw.len() {
+                let text = try { std.text.from_utf8_slice(raw[from..to])? } catch { _ => "" }
+                s.paste(text)
+            }
+        }
+        _ => return .None,
+    }
+    .Redraw
+}
+
+/// Runs the UI until the user quits; returns the exit status.
+pub fn run_ui(move repo: str, theme: Theme) -> u8 needs {
+    std.sys.Process, std.sys.Env, std.tasks.Tasks, std.os.Libc, std.os.ExitCleanup,
+    terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+} {
+    let config = tui.RunConfig { title: "lazyactions", tick_ms: 100u64 }
+    let rt = tui.Runtime.new<Reply>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    // An empty palette keeps the terminal's own background and text colours.
+    rt.set_theme(tui.Theme { depth: rt.caps.color })
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Reply>(0)
+    defer std.sync.Channel.release(inbox)
+    let requests = std.sync.Channel.new<Request>(0)
+    defer std.sync.Channel.release(requests)
+
+    let state = State.new(repo.clone())
+    state.theme = theme
+    state.ask(.Branch)
+    state.ask(.Workflows)
+    hand_off(mut state, requests)
+
+    let waker = wake.waker()
+    let status: i32 = 0
+    scope {
+        let a = fork { worker(repo, requests, inbox, waker) }
+        let b = fork { worker(repo, requests, inbox, waker) }
+        let c = fork { worker(repo, requests, inbox, waker) }
+        status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v =>
+                s.tick(v.now())
+                hand_off(mut s, requests)
+                draw(mut s, mut v)
+            },
+            { mut s, move reply =>
+                s.receive(move reply)
+                hand_off(mut s, requests)
+                .Redraw
+            },
+            { mut s, ev, raw =>
+                let action = on_event(mut s, ev, raw)
+                hand_off(mut s, requests)
+                action
+            },
+        )
+        // Leaving the scope would wait for any `gh` still running. The terminal is already
+        // restored, so end the process now; a write already handed to `gh` still completes.
+        if state.pending > 0 { std.sys.Process.exit(if status == 0 { 0u8 } else { 1u8 }) }
+        std.sync.Channel.close(requests)
+        std.sync.Channel.close(inbox)
+        std.tasks.Task.cancel(move a)
+        std.tasks.Task.cancel(move b)
+        std.tasks.Task.cancel(move c)
+    }
+    if status == 0 { 0 } else { 1 }
+}

@@ -1,0 +1,537 @@
+namespace lazyactions
+
+fn valid_name(name: str) -> bool {
+    let b = std.bytes.of_str(name)
+    if b.is_empty() || (b[0] >= 48 && b[0] <= 57) { return false }
+    for c in b { if !is_word_byte(c) { return false } }
+    !std.text.ascii_lower_str(name).starts_with("github_")
+}
+
+/// Why the form can't be sent yet, or empty when it can.
+pub fn form_problem(f: Form, existing: Vec<str>) -> str {
+    if f.kind == .NewEnvironment {
+        if f.name.trim().is_empty() { return "Name is required" }
+    } else {
+        if !valid_name(f.name) {
+            return "Name: letters, digits and _, not starting with a digit or GITHUB_"
+        }
+        if f.value.is_empty() { return "Value is required" }
+    }
+    if f.kind == .NewSecret || f.kind == .NewVariable || f.kind == .NewEnvironment {
+        let wanted = std.text.ascii_lower_str(f.name)
+        for n in existing {
+            if std.text.ascii_lower_str(n) == wanted { return "${f.name} already exists" }
+        }
+    }
+    ""
+}
+
+fn State.existing_names(s: State, kind: FormKind) -> Vec<str> {
+    let out = Vec.new<str>()
+    if kind == .NewSecret {
+        for x in s.secrets.all { out.push(x.name.clone()) }
+    } else if kind == .NewVariable {
+        for x in s.variables.all { out.push(x.name.clone()) }
+    } else if kind == .NewEnvironment {
+        for x in s.environments.all { out.push(x.name.clone()) }
+    }
+    out
+}
+
+fn State.open_form(mut s: State, kind: FormKind, move name: str, move value: str) {
+    let field: u8 = if kind == .EditSecret || kind == .EditVariable { 1 } else { 0 }
+    s.form = .Some(Form { kind, env: s.env(), name, value, field, problem: "" })
+}
+
+fn State.submit_form(mut s: State) {
+    let .Some(f) = s.form else { return }
+    let problem = form_problem(f, s.existing_names(f.kind))
+    let form: Form = f.clone()
+    if !problem.is_empty() {
+        form.problem = problem
+        s.form = .Some(move form)
+        return
+    }
+    let request: Request = match form.kind {
+        .NewSecret | .EditSecret => .SetSecret {
+            env: form.env.clone(), name: form.name.clone(), value: form.value.clone(),
+        },
+        .NewVariable | .EditVariable => .SetVariable {
+            env: form.env.clone(),
+            name: form.name.clone(),
+            value: form.value.clone(),
+            exists: form.kind == .EditVariable,
+        },
+        .NewEnvironment => .CreateEnvironment(form.name.trim().clone()),
+    }
+    s.form = .None
+    s.ask(move request)
+}
+
+fn drop_last_char(mut s: str) {
+    if s.is_empty() { return }
+    let at = s.len() - 1
+    while at > 0 && !s.is_char_boundary(at) { at -= 1 }
+    s = s[0..at].clone()
+}
+
+fn push_scalar(mut s: str, code: u32) {
+    let c = code
+    let b = std.bytes.Bytes.with_capacity(4)
+    if c < 128 {
+        b.push_byte(c.to_u8())
+    } else if c < 2048 {
+        b.push_byte((192 | (c >> 6)).to_u8())
+        b.push_byte((128 | (c & 63)).to_u8())
+    } else if c < 65536 {
+        b.push_byte((224 | (c >> 12)).to_u8())
+        b.push_byte((128 | ((c >> 6) & 63)).to_u8())
+        b.push_byte((128 | (c & 63)).to_u8())
+    } else {
+        b.push_byte((240 | (c >> 18)).to_u8())
+        b.push_byte((128 | ((c >> 12) & 63)).to_u8())
+        b.push_byte((128 | ((c >> 6) & 63)).to_u8())
+        b.push_byte((128 | (c & 63)).to_u8())
+    }
+    s.push(try { b.to_str()? } catch { _ => "" })
+}
+
+/// Whether a key code is a character the user typed, not a named key.
+fn is_printable(code: u32) -> bool {
+    code >= 32 && code != 127 && (code < 57344 || (code > 63743 && code <= 1114111))
+}
+
+/// Inserts pasted text into whatever is taking input. Secrets may be many lines long.
+pub fn State.paste(mut s: State, text: str) {
+    if s.filtering {
+        s.filter_text.push(clean(text))
+        return
+    }
+    let .Some(f) = s.form else { return }
+    let form: Form = f.clone()
+    let unix = text.replace("\r\n", "\n").replace("\r", "\n")
+    if form.field == 0 { form.name.push(clean(unix).trim()) } else { form.value.push(unix) }
+    s.form = .Some(move form)
+}
+
+fn State.form_key(mut s: State, code: u32, mods: u8) {
+    let .Some(f) = s.form else { return }
+    let form: Form = f.clone()
+    let single = form.kind == .NewEnvironment || form.kind == .EditSecret || form.kind == .EditVariable
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if code == terminal.KEY_ESCAPE {
+        s.form = .None
+        return
+    }
+    if code == terminal.KEY_ENTER {
+        if !single && form.field == 0 {
+            form.field = 1
+            s.form = .Some(move form)
+        } else {
+            s.submit_form()
+        }
+        return
+    }
+    if code == terminal.KEY_TAB {
+        if !single { form.field = 1 - form.field }
+    } else if code == terminal.KEY_BACKSPACE {
+        if form.field == 0 { drop_last_char(mut form.name) } else { drop_last_char(mut form.value) }
+    } else if ctrl && code == 'u' {
+        if form.field == 0 { form.name = "" } else { form.value = "" }
+    } else if !ctrl && is_printable(code) {
+        if form.field == 0 { push_scalar(mut form.name, code) } else { push_scalar(mut form.value, code) }
+    }
+    form.problem = ""
+    s.form = .Some(move form)
+}
+
+fn State.apply_filter(mut s: State, text: str) {
+    match s.pane {
+        .Workflows => { s.workflows.set_filter(text); s.load_runs() }
+        .Runs => { s.runs.set_filter(text); s.load_jobs() }
+        .Jobs => { s.jobs.set_filter(text); s.show_job() }
+        .Targets => { s.targets.set_filter(text); s.load_values() }
+        .Secrets => s.secrets.set_filter(text),
+        .Variables => s.variables.set_filter(text),
+        .Environments => s.environments.set_filter(text),
+    }
+}
+
+fn State.current_filter(s: State) -> str {
+    match s.pane {
+        .Workflows => s.workflows.filter.clone(),
+        .Runs => s.runs.filter.clone(),
+        .Jobs => s.jobs.filter.clone(),
+        .Targets => s.targets.filter.clone(),
+        .Secrets => s.secrets.filter.clone(),
+        .Variables => s.variables.filter.clone(),
+        .Environments => s.environments.filter.clone(),
+    }
+}
+
+fn State.filter_key(mut s: State, code: u32, mods: u8) {
+    if code == terminal.KEY_ESCAPE {
+        s.filtering = false
+        s.filter_text = ""
+        s.apply_filter("")
+    } else if code == terminal.KEY_ENTER {
+        s.filtering = false
+        s.apply_filter(s.filter_text.clone())
+    } else if code == terminal.KEY_BACKSPACE {
+        drop_last_char(mut s.filter_text)
+    } else if (mods & terminal.MOD_CTRL) != 0 && code == 'u' {
+        s.filter_text = ""
+    } else if (mods & terminal.MOD_CTRL) == 0 && is_printable(code) && s.filter_text.len() < 50 {
+        push_scalar(mut s.filter_text, code)
+    }
+}
+
+/// Selects a step of the log (-1 for all of it) and shows its top.
+pub fn State.select_step(mut s: State, step: i64) {
+    let last = s.log.steps.len().to_i64() - 1
+    if step < -1 || step > last || step == s.step { return }
+    s.step = step
+    s.rows_width = 0
+    s.log_top = 0
+    s.follow = false
+}
+
+pub fn State.scroll_log(mut s: State, up: bool, lines: u64) {
+    let max = if s.rows.len() > s.log_height { s.rows.len() - s.log_height } else { 0 }
+    if up {
+        s.log_top = if s.log_top > lines { s.log_top - lines } else { 0 }
+        s.follow = false
+    } else {
+        s.log_top = std.num.min(s.log_top + lines, max)
+        s.follow = s.log_top == max
+    }
+}
+
+fn State.has_steps(s: State) -> bool { s.log.steps.len() > 0 }
+
+/// Moves the selection of the list in `pane` and loads whatever depends on it.
+pub fn State.move_selection(mut s: State, pane: Pane, up: bool) {
+    match pane {
+        .Workflows => if (if up { s.workflows.prev() } else { s.workflows.next() }) { s.load_runs() },
+        .Runs => if (if up { s.runs.prev() } else { s.runs.next() }) { s.load_jobs() },
+        .Jobs => if (if up { s.jobs.prev() } else { s.jobs.next() }) { s.show_job() },
+        .Targets => if (if up { s.targets.prev() } else { s.targets.next() }) { s.load_values() },
+        .Secrets => { let _ = if up { s.secrets.prev() } else { s.secrets.next() } }
+        .Variables => { let _ = if up { s.variables.prev() } else { s.variables.next() } }
+        .Environments => { let _ = if up { s.environments.prev() } else { s.environments.next() } }
+    }
+}
+
+fn State.vertical(mut s: State, up: bool) {
+    if s.pane == .Jobs && s.tab == .Logs {
+        if !s.step_focused {
+            s.scroll_log(up, 1)
+            return
+        }
+        if s.has_steps() {
+            s.select_step(if up { s.step - 1 } else { s.step + 1 })
+            return
+        }
+    }
+    s.move_selection(s.pane, up)
+}
+
+/// The panes of the current section, top to bottom.
+fn State.panes(s: State) -> Vec<Pane> {
+    match s.section {
+        .Actions => [.Workflows, .Runs, .Jobs],
+        .Secrets => [.Targets, .Secrets],
+        .Variables => [.Targets, .Variables],
+        .Environments => [.Environments],
+    }
+}
+
+/// Focuses the pane above or below; returns whether it moved.
+fn State.step_pane(mut s: State, up: bool) -> bool {
+    let panes = s.panes()
+    for i in 0..panes.len() {
+        if panes[i] != s.pane { continue }
+        if up && i > 0 {
+            s.pane = panes[i - 1]
+            return true
+        }
+        if !up && i + 1 < panes.len() {
+            s.pane = panes[i + 1]
+            return true
+        }
+    }
+    false
+}
+
+/// Reloads what hangs below the newly focused Actions pane.
+fn State.reload_pane(mut s: State) {
+    match s.pane {
+        .Workflows => s.load_runs(),
+        .Runs => s.load_jobs(),
+        .Jobs => s.show_job(),
+        _ => (),
+    }
+}
+
+/// What `y` puts on the clipboard for the focused pane.
+fn State.yank_text(s: State) -> str {
+    match s.pane {
+        .Workflows => {
+            let x = s.workflows.current()
+            if x is .Some(w) { return w.url.clone() }
+        }
+        .Runs | .Jobs => {
+            let x = s.runs.current()
+            if x is .Some(r) { return r.url.clone() }
+        }
+        .Targets => (),
+        .Secrets => {
+            let x = s.secrets.current()
+            if x is .Some(v) { return v.name.clone() }
+        }
+        .Variables => {
+            let x = s.variables.current()
+            if x is .Some(v) { return v.value.clone() }
+        }
+        .Environments => {
+            let x = s.environments.current()
+            if x is .Some(e) { return e.url.clone() }
+        }
+    }
+    ""
+}
+
+fn State.yank(mut s: State) {
+    let text = s.yank_text()
+    if !text.is_empty() { s.ask(.Copy(move text)) }
+}
+
+fn State.where_(s: State) -> str {
+    let env = s.env()
+    if env.is_empty() { "the repository" } else { "environment $env" }
+}
+
+fn State.delete(mut s: State) {
+    let env = s.env()
+    let place = s.where_()
+    if s.section == .Secrets {
+        if s.secrets.current() is .Some(x) {
+            s.confirm = .Some(Confirm {
+                message: "Delete secret ${x.name} from $place?",
+                action: .DeleteSecret { env: env.clone(), name: x.name.clone() },
+            })
+        }
+    } else if s.section == .Variables {
+        if s.variables.current() is .Some(x) {
+            s.confirm = .Some(Confirm {
+                message: "Delete variable ${x.name} from $place?",
+                action: .DeleteVariable { env: env.clone(), name: x.name.clone() },
+            })
+        }
+    } else if s.section == .Environments {
+        if s.environments.current() is .Some(x) {
+            s.confirm = .Some(Confirm {
+                message: "Delete environment ${x.name} with all its secrets and variables?",
+                action: .DeleteEnvironment(x.name.clone()),
+            })
+        }
+    }
+}
+
+fn State.create(mut s: State) {
+    match s.section {
+        .Secrets => s.open_form(.NewSecret, "", ""),
+        .Variables => s.open_form(.NewVariable, "", ""),
+        .Environments => s.open_form(.NewEnvironment, "", ""),
+        .Actions => (),
+    }
+}
+
+fn State.edit(mut s: State) {
+    if s.section == .Secrets {
+        // A secret's value can't be read back, so editing starts empty.
+        if s.secrets.current() is .Some(x) { s.open_form(.EditSecret, x.name.clone(), "") }
+    } else if s.section == .Variables {
+        if s.variables.current() is .Some(x) { s.open_form(.EditVariable, x.name.clone(), x.value.clone()) }
+    }
+}
+
+/// Handles a key press; returns whether to quit.
+pub fn State.key(mut s: State, code: u32, mods: u8) -> bool {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    if ctrl && code == 'c' { return true }
+    if s.form is .Some(_) {
+        s.form_key(code, mods)
+        return false
+    }
+    if s.filtering {
+        s.filter_key(code, mods)
+        return false
+    }
+    if s.confirm is .Some(c) {
+        if code == 'y' || code == 'Y' {
+            let action: Request = c.action.clone()
+            s.confirm = .None
+            s.ask(move action)
+        } else if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
+            s.confirm = .None
+        }
+        return false
+    }
+    if ctrl {
+        if code == 'r' { s.refresh() }
+        return false
+    }
+
+    if code == 'q' { return true }
+    if code == '?' {
+        s.help = !s.help
+    } else if code == terminal.KEY_ESCAPE {
+        if s.help {
+            s.help = false
+        } else if s.fullscreen {
+            s.fullscreen = false
+        } else if s.pane == .Jobs && s.tab == .Logs && !s.step_focused {
+            s.step_focused = true
+        } else if !s.error.is_empty() {
+            s.refresh()
+        }
+    } else if s.help {
+        return false
+    } else if code == terminal.KEY_UP {
+        if s.fullscreen { s.scroll_log(true, 1) } else { s.vertical(true) }
+    } else if code == terminal.KEY_DOWN {
+        if s.fullscreen { s.scroll_log(false, 1) } else { s.vertical(false) }
+    } else if code == terminal.KEY_PAGE_UP {
+        s.scroll_log(true, s.log_height)
+    } else if code == terminal.KEY_PAGE_DOWN {
+        s.scroll_log(false, s.log_height)
+    } else if code == 'L' {
+        if s.fullscreen { s.fullscreen = false } else if s.pane == .Jobs { s.fullscreen = true }
+    } else if s.fullscreen {
+        return false
+    } else if code == terminal.KEY_ENTER {
+        if s.pane == .Jobs && s.tab == .Logs {
+            s.step_focused = false
+        } else if s.pane == .Environments {
+            if s.environments.current() is .Some(e) {
+                let name: str = e.name.clone()
+                s.open_section(.Secrets)
+                for i in 0..s.targets.len() {
+                    if s.targets.all[s.targets.shown[i]].env == name {
+                        if s.targets.select(i) { s.load_values() }
+                    }
+                }
+            }
+        }
+    } else if code == 'k' {
+        if s.step_pane(true) { s.reload_pane() }
+    } else if code == 'j' {
+        if s.step_pane(false) { s.reload_pane() }
+    } else if code == 'h' || code == terminal.KEY_LEFT || (code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0) {
+        let _ = s.step_pane(true)
+    } else if code == 'l' || code == terminal.KEY_RIGHT || code == terminal.KEY_TAB {
+        let _ = s.step_pane(false)
+    } else if code == 'w' {
+        if s.pane == .Jobs { s.move_selection(.Jobs, true) }
+    } else if code == 's' {
+        if s.pane == .Jobs { s.move_selection(.Jobs, false) }
+    } else if code == 'A' {
+        s.open_section(.Actions)
+    } else if code == 'S' {
+        s.open_section(.Secrets)
+    } else if code == 'V' {
+        s.open_section(.Variables)
+    } else if code == 'E' {
+        s.open_section(.Environments)
+    } else if code == '1' {
+        s.tab = .Info
+    } else if code == '2' {
+        s.tab = .Logs
+    } else if code == '/' {
+        s.filtering = true
+        s.filter_text = s.current_filter()
+    } else if code == 'y' {
+        s.yank()
+    } else if code == 'n' {
+        s.create()
+    } else if code == 'e' {
+        s.edit()
+    } else if code == 'd' {
+        s.delete()
+    } else if code == 't' {
+        if s.pane == .Workflows && !s.branch.is_empty() {
+            if s.workflows.current() is .Some(w) {
+                s.ask(.Trigger { workflow: w.id, name: w.name.clone(), branch: s.branch.clone() })
+            }
+        }
+    } else if code == 'c' {
+        if s.pane == .Runs {
+            if s.runs.current() is .Some(r) && r.is_running() {
+                s.confirm = .Some(Confirm { message: "Cancel this run?", action: .Cancel(r.id) })
+            }
+        }
+    } else if code == 'r' {
+        if s.pane == .Runs { if s.runs.current() is .Some(r) { s.ask(.Rerun(r.id)) } }
+    } else if code == 'R' {
+        if s.pane == .Runs {
+            if s.runs.current() is .Some(r) && r.is_failed() { s.ask(.RerunFailed(r.id)) }
+        }
+    }
+    false
+}
+
+fn State.hit_at(s: State, x: u64, y: u64) -> Option<Target_> {
+    // Later hits are drawn over earlier ones, so the last match wins.
+    let found: Option<Target_> = .None
+    for h in s.hits {
+        if h.y == y && x >= h.x && x < h.x + h.w { found = .Some(h.target) }
+    }
+    found
+}
+
+fn State.modal_open(s: State) -> bool {
+    s.help || s.filtering || s.confirm.is_some() || s.form.is_some()
+}
+
+pub fn State.click(mut s: State, x: u64, y: u64) {
+    if s.modal_open() || s.fullscreen { return }
+    let .Some(target) = s.hit_at(x, y) else { return }
+    match target {
+        .Panel { pane } => s.pane = pane,
+        .Section { section } => s.open_section(section),
+        .Tab { tab } => s.tab = tab,
+        .Step { index } => {
+            s.pane = .Jobs
+            s.step_focused = true
+            s.select_step(index)
+        }
+        .Row { pane, index } => {
+            s.pane = pane
+            match pane {
+                .Workflows => if s.workflows.select(index) { s.load_runs() },
+                .Runs => if s.runs.select(index) { s.load_jobs() },
+                .Jobs => if s.jobs.select(index) { s.show_job() },
+                .Targets => if s.targets.select(index) { s.load_values() },
+                .Secrets => { let _ = s.secrets.select(index) }
+                .Variables => { let _ = s.variables.select(index) }
+                .Environments => { let _ = s.environments.select(index) }
+            }
+        }
+    }
+}
+
+/// Mouse wheel: over the logs it scrolls them, elsewhere it moves the focused list.
+pub fn State.wheel(mut s: State, x: u64, up: bool) {
+    if s.modal_open() { return }
+    if s.fullscreen {
+        s.scroll_log(up, 3)
+        return
+    }
+    let over_detail = x >= left_width(s.cols)
+    if over_detail && s.section == .Actions && s.tab == .Logs && s.log_state == .Loaded {
+        s.scroll_log(up, 3)
+        return
+    }
+    s.move_selection(s.pane, up)
+}

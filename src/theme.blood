@@ -1,0 +1,219 @@
+namespace lazyactions
+
+// Colours and borders: lazygit's defaults, then lazygit's own config, then
+// `lazyactions/config.yml`, each overriding the one before. Both files use lazygit's
+// `gui.theme` and `gui.border` keys. Named colours are the terminal's own, so they follow the
+// terminal theme.
+//
+// A colour is 0 (the terminal's default), `SET` plus 24-bit RGB, or `ANSI` plus a palette index.
+
+pub const SET: u32 = 0x1000000
+pub const ANSI: u32 = 0x2000000
+
+pub const RED: u32 = 0x2000001
+pub const GREEN: u32 = 0x2000002
+pub const YELLOW: u32 = 0x2000003
+pub const BLUE: u32 = 0x2000004
+pub const CYAN: u32 = 0x2000006
+pub const GRAY: u32 = 0x2000008
+pub const LIGHT_RED: u32 = 0x2000009
+pub const LIGHT_GREEN: u32 = 0x200000A
+pub const LIGHT_YELLOW: u32 = 0x200000B
+
+/// One lazygit style list, such as `[green, bold]`.
+@derive(Copy, Eq)
+pub struct Pen {
+    pub color: u32 = 0
+    pub bold: bool = false
+    pub underline: bool = false
+    pub reverse: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum BorderStyle { Rounded, Single, Double, Thick, Hidden }
+
+@derive(Copy)
+pub struct Theme {
+    pub active: Pen
+    pub inactive: Pen
+    pub searching: Pen
+    pub options: Pen
+    /// Background of the selected line in the focused panel.
+    pub selected: Pen
+    /// The same in the other panels.
+    pub inactive_selected: Pen
+    pub text: Pen
+    pub border: BorderStyle
+}
+
+pub fn Theme.lazygit() -> Theme {
+    Theme {
+        active: Pen { color: GREEN, bold: true },
+        inactive: Pen {},
+        searching: Pen { color: CYAN, bold: true },
+        options: Pen { color: BLUE },
+        selected: Pen { color: BLUE, bold: true },
+        inactive_selected: Pen { bold: true },
+        text: Pen {},
+        border: .Rounded,
+    }
+}
+
+fn palette_index(name: str) -> Option<u32> {
+    let names: Vec<str> = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+    for i in 0..names.len() {
+        if names[i] == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+fn hex_value(s: str) -> Option<u32> {
+    if s.len() != 7 || !s.starts_with("#") { return .None }
+    let b = std.bytes.of_str(s)
+    let n: u32 = 0
+    for i in 1u64..7 {
+        let c = b[i]
+        let digit: u8 = if c >= 48 && c <= 57 {
+            c - 48
+        } else if c >= 97 && c <= 102 {
+            c - 87
+        } else if c >= 65 && c <= 70 {
+            c - 55
+        } else {
+            return .None
+        }
+        n = n * 16 + digit.to_u32()
+    }
+    .Some(n)
+}
+
+/// A pen from lazygit's words: colour names, `#rrggbb`, palette numbers and attributes.
+pub fn pen_of(words: Vec<str>) -> Pen {
+    let p = Pen {}
+    for word in words {
+        let w = std.text.ascii_lower_str(word)
+        let named = palette_index(w)
+        let hex = hex_value(w)
+        if w == "bold" {
+            p.bold = true
+        } else if w == "underline" {
+            p.underline = true
+        } else if w == "reverse" {
+            p.reverse = true
+        } else if named is .Some(i) {
+            p.color = ANSI + i
+        } else if hex is .Some(rgb) {
+            p.color = SET + rgb
+        } else {
+            let number: Option<u64> = try std.num.parse_u64(w)
+            if number is .Some(n) && n < 256 { p.color = ANSI + n.to_u32() }
+        }
+    }
+    p
+}
+
+/// The words listed under `key`, when there are any.
+fn words_at(doc: yaml.Doc, map: yaml.NodeId, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let found = doc.get(map, key)
+    let .Some(list) = found else { return out }
+    let i: u64 = 0
+    while true {
+        let item = doc.at(list, i)
+        let .Some(id) = item else { break }
+        let text = doc.as_str(id)
+        if text is .Some(t) { out.push(t.clone()) }
+        i += 1
+    }
+    out
+}
+
+fn override_pen(doc: yaml.Doc, map: yaml.NodeId, key: str, mut pen: Pen) {
+    let words = words_at(doc, map, key)
+    if words.len() > 0 { pen = pen_of(words) }
+}
+
+fn override_theme(doc: yaml.Doc, map: yaml.NodeId, mut t: Theme) {
+    override_pen(doc, map, "activeBorderColor", mut t.active)
+    override_pen(doc, map, "inactiveBorderColor", mut t.inactive)
+    override_pen(doc, map, "searchingActiveBorderColor", mut t.searching)
+    override_pen(doc, map, "optionsTextColor", mut t.options)
+    override_pen(doc, map, "selectedLineBgColor", mut t.selected)
+    override_pen(doc, map, "inactiveViewSelectedLineBgColor", mut t.inactive_selected)
+    override_pen(doc, map, "defaultFgColor", mut t.text)
+}
+
+/// Lays the settings of one lazygit config file over `t`. A file that isn't YAML changes nothing.
+pub fn Theme.apply(mut t: Theme, source: str) {
+    let parsed = try yaml.Doc.parse(std.bytes.of_str(source))
+    match move parsed {
+        .Err(_) => return,
+        .Ok(doc) => {
+            let root = doc.root_id()
+            let .Some(top) = root else { return }
+            let found = doc.get(top, "gui")
+            let .Some(gui) = found else { return }
+            // `darkTheme` wins over `theme`, as in lazygit on a dark terminal.
+            let sections: Vec<str> = ["theme", "darkTheme"]
+            for name in sections {
+                let section = doc.get(gui, name)
+                if section is .Some(map) { override_theme(doc, map, mut t) }
+            }
+            let border = doc.get(gui, "border")
+            if border is .Some(id) {
+                let value = doc.as_str(id)
+                if value is .Some(v) {
+                    t.border = if v == "single" {
+                        .Single
+                    } else if v == "double" {
+                        .Double
+                    } else if v == "bold" {
+                        .Thick
+                    } else if v == "hidden" {
+                        .Hidden
+                    } else {
+                        .Rounded
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn env_or_empty(name: str) -> str needs { std.sys.Env } {
+    let value = std.sys.Env.var(name)
+    if value is .Some(v) { v.clone() } else { "" }
+}
+
+/// The directory holding per-application config directories.
+fn config_home() -> str needs { std.sys.Env } {
+    let xdg = env_or_empty("XDG_CONFIG_HOME")
+    if xdg.is_empty() { "${env_or_empty("HOME")}/.config" } else { xdg }
+}
+
+/// The config files lazygit would read, later ones winning.
+fn lazygit_files() -> Vec<str> needs { std.sys.Env } {
+    let listed = env_or_empty("LG_CONFIG_FILE")
+    if !listed.is_empty() { return listed.split(",") }
+    let explicit = env_or_empty("CONFIG_DIR")
+    if !explicit.is_empty() { return ["$explicit/config.yml"] }
+    let mac = "${env_or_empty("HOME")}/Library/Application Support/lazygit/config.yml"
+    ["${config_home()}/lazygit/config.yml", mac]
+}
+
+/// lazyactions' own config file; `LAZYACTIONS_CONFIG` names another.
+fn own_file() -> str needs { std.sys.Env } {
+    let named = env_or_empty("LAZYACTIONS_CONFIG")
+    if named.is_empty() { "${config_home()}/lazyactions/config.yml" } else { named }
+}
+
+pub fn load_theme() -> Theme needs { std.sys.Env, std.sys.Fs } {
+    let t = Theme.lazygit()
+    let files = lazygit_files()
+    files.push(own_file())
+    for path in files {
+        let read: Option<str> = try std.sys.Fs.read_text(path)
+        if read is .Some(source) { t.apply(source) }
+    }
+    t
+}

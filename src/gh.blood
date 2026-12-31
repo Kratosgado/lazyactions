@@ -1,0 +1,88 @@
+namespace lazyactions
+
+/// A failed `gh` call. `status` is the HTTP status, or 0 when there was none.
+pub struct GhError {
+    pub status: u16
+    pub message: str
+}
+
+/// The HTTP status in gh's `... (HTTP 404)` error line, or 0.
+pub fn http_status(stderr: str) -> u16 {
+    let i = stderr.find("(HTTP ") ?? stderr.len()
+    let b = std.bytes.of_str(stderr)
+    let p = i + 6
+    let n: u16 = 0
+    let digits: u64 = 0
+    while p < b.len() && digits < 3 && b[p] >= 48 && b[p] <= 57 {
+        n = n * 10 + (b[p] - 48).to_u16()
+        p += 1
+        digits += 1
+    }
+    n
+}
+
+/// Turns what gh printed on failure into a short message for the status bar.
+pub fn explain(stderr: str) -> GhError {
+    let status = http_status(stderr)
+    let lower = std.text.ascii_lower_str(stderr)
+    let message: str = if status == 401 {
+        "Authentication failed: run 'gh auth login'"
+    } else if (status == 403 || status == 429) && lower.contains("rate limit") {
+        "Rate limit exceeded"
+    } else if status == 403 {
+        "Access denied"
+    } else if status == 404 {
+        "Resource not found"
+    } else if status == 429 {
+        "Too many requests"
+    } else if status >= 500 {
+        "GitHub server error"
+    } else {
+        let lines = stderr.trim().lines()
+        if lines.len() == 0 { "gh failed" } else { clean(lines[0]) }
+    }
+    GhError { status, message }
+}
+
+pub fn GhError.retryable(e: GhError) -> bool {
+    e.status == 429 || e.status >= 500 || e.message == "Rate limit exceeded"
+}
+
+/// Runs `gh` and returns its stdout. `input`, when not empty, is written to its stdin, which
+/// keeps values such as secrets out of the process list.
+pub fn gh(move args: Vec<str>, input: str) -> str needs { std.sys.Process } fails { GhError } {
+    let cmd = std.sys.command("gh")
+    cmd.args = args
+    cmd.timeout_ns = 30_000_000_000
+    let out = try {
+        if input.is_empty() {
+            std.sys.Process.run_status(cmd)?
+        } else {
+            let child = std.sys.spawn_stdin(cmd)?
+            // A child that exits early breaks the pipe; its own stderr says why.
+            try { child.write_all(std.bytes.of_str(input))? } catch { _ => () }
+            std.sys.PipeChild.close(move child)?
+        }
+    } catch {
+        _ => fail GhError { status: 0, message: "cannot run gh: is it installed?" }
+    }
+    if out.status == std.sys.Exit.Code(0) { return out.stdout.clone() }
+    fail explain(out.stderr)
+}
+
+/// Like `gh`, retrying rate limits and server errors with exponential backoff. For reads only.
+pub fn gh_retry(args: Vec<str>) -> str needs { std.sys.Process, std.tasks.Tasks } fails { GhError } {
+    let delay: i64 = 1000
+    for attempt in 0..3 {
+        let res = try gh(args.clone(), "")
+        match move res {
+            .Ok(text) => return text,
+            .Err(e) => {
+                if !e.retryable() { fail e }
+                try { std.tasks.sleep(std.time.millis(delay))? } catch { _ => fail e }
+                delay = delay * 2
+            }
+        }
+    }
+    gh(args.clone(), "")?
+}

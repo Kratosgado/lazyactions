@@ -1,0 +1,45 @@
+namespace lazyactions
+
+test "reads lazygit colour words" {
+    let words: Vec<str> = ["#7aa2f7", "bold"]
+    assert pen_of(words) == Pen { color: SET + 0x7aa2f7, bold: true }
+    let named: Vec<str> = ["magenta", "underline"]
+    assert pen_of(named) == Pen { color: ANSI + 5, underline: true }
+}
+
+test "lays a lazygit config over the defaults" {
+    let t = Theme.lazygit()
+    t.apply("gui:\n  border: double\n  theme:\n    activeBorderColor:\n      - '#ff0000'\n      - bold\n    selectedLineBgColor: [reverse]\n")
+    assert t.active == Pen { color: SET + 0xff0000, bold: true }
+    assert t.selected == Pen { reverse: true }
+    assert t.border == .Double
+    assert t.options == Theme.lazygit().options
+    t.apply("git:\n  paging: {}\n")
+    assert t.border == .Double
+}
+
+test "its own config wins over lazygit's" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lazyactions")?
+        defer std.r#test.TempDir.close(move dir)?
+        let theirs = dir.join("lazygit.yml")?
+        let mine = dir.join("config.yml")?
+        std.sys.write_text(theirs, "gui:\n  border: double\n  theme:\n    optionsTextColor: [red]\n")?
+        std.sys.write_text(mine, "gui:\n  theme:\n    optionsTextColor: [cyan]\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("LG_CONFIG_FILE", theirs)
+            std.sys.Env.TestControl.set("LAZYACTIONS_CONFIG", mine)
+            let t = load_theme()
+            assert t.options == Pen { color: CYAN }
+            assert t.border == .Double
+        }
+    }
+}
+
+test "draws with the configured colours and border" {
+    let s = State.new("o/r")
+    s.theme.apply("gui:\n  border: single\n  theme:\n    activeBorderColor: [yellow]\n")
+    let lines = s.screen(80, 20)
+    assert lines[1].spans[0].text.starts_with("┌")
+    assert lines[1].spans[0].fg == YELLOW
+}

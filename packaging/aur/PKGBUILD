@@ -1,5 +1,5 @@
 # Packages the prebuilt release binary. For a new release, set pkgver and run updpkgsums.
-pkgname=lazyactions-bin
+pkgname=lazyactions-blood-bin
 pkgver=0.1.0
 pkgrel=1
 pkgdesc='A lazygit-style TUI for GitHub Actions, secrets, variables and environments'
@@ -11,7 +11,7 @@ optdepends=('git: detect the repository from its remote'
             'wl-clipboard: copy to the clipboard on Wayland'
             'xclip: copy to the clipboard on X11')
 provides=('lazyactions')
-conflicts=('lazyactions')
+conflicts=('lazyactions' 'lazyactions-bin')
 options=('!strip' '!debug')
 source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/lazyactions-linux-x86_64.tar.gz")
 source_aarch64=("$pkgname-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/lazyactions-linux-arm64.tar.gz")

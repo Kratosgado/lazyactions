@@ -10,6 +10,8 @@ variables and environments added.
 - `git`, and a repository whose `origin` is on github.com
 - `wl-copy`, `xclip` or `pbcopy` for copying (without one, the text is shown to copy by hand)
 
+![lazyactions showing the workflows, runs and jobs panels beside a job log](docs/screenshot.png)
+
 ## Install
 
 Linux (x86-64, arm64) and macOS (Apple Silicon):

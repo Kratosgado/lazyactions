@@ -1,0 +1,25 @@
+# Packages the prebuilt release binary. For a new release, set pkgver and run updpkgsums.
+pkgname=lazyactions-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='A lazygit-style TUI for GitHub Actions, secrets, variables and environments'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Kratosgado/lazyactions'
+license=('MIT')
+depends=('glibc' 'github-cli')
+optdepends=('git: detect the repository from its remote'
+            'wl-clipboard: copy to the clipboard on Wayland'
+            'xclip: copy to the clipboard on X11')
+provides=('lazyactions')
+conflicts=('lazyactions')
+options=('!strip' '!debug')
+source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/lazyactions-linux-x86_64.tar.gz")
+source_aarch64=("$pkgname-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/lazyactions-linux-arm64.tar.gz")
+sha256sums_x86_64=('2d7de320d22dfb724b175501698d126fd049128f08350bb55c6bfe1b5d2ba5d3')
+sha256sums_aarch64=('1cb5fbab5919fef55f6dab1eec3506296356b23efca171286f762bd9d7e0e2b6')
+
+package() {
+    install -Dm755 lazyactions "$pkgdir/usr/bin/lazyactions"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 config.example.yml "$pkgdir/usr/share/doc/$pkgname/config.example.yml"
+}

@@ -46,9 +46,14 @@ lazyactions /path/to/repo
 
 ## Releasing
 
-Set the version in `package.blood` and `main.blood`, commit, then push a tag such as `v0.2.0`.
-CI builds the three targets and publishes them. Then update `pkgver` and the checksums in
-`packaging/aur/PKGBUILD`.
+```sh
+scripts/release.sh patch      # or minor, major, or an explicit 1.2.3
+```
+
+It bumps the version, runs `blood check` and `blood test`, commits, tags and pushes. CI then
+builds the three targets and publishes the release. `--no-push` stops after tagging and
+`--force` moves an existing tag. Afterwards, set `pkgver` in `packaging/aur/PKGBUILD` and
+run `updpkgsums` there.
 
 ## Configuration
 

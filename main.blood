@@ -1,6 +1,6 @@
 namespace lazyactions
 
-pub const VERSION: str = "0.1.1"
+pub const VERSION: str = "0.1.2"
 
 const USAGE: str = "usage: lazyactions [PATH]\n\n  PATH           a directory inside a GitHub repository (default: .)\n  -h, --help     show this help\n  -V, --version  show the version"
 

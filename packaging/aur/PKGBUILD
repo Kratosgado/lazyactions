@@ -1,6 +1,6 @@
 # Packages the prebuilt release binary. For a new release, set pkgver and run updpkgsums.
 pkgname=lazyactions-blood-bin
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc='A lazygit-style TUI for GitHub Actions, secrets, variables and environments'
 arch=('x86_64' 'aarch64')
@@ -15,8 +15,8 @@ conflicts=('lazyactions' 'lazyactions-bin')
 options=('!strip' '!debug')
 source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/lazyactions-linux-x86_64.tar.gz")
 source_aarch64=("$pkgname-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/lazyactions-linux-arm64.tar.gz")
-sha256sums_x86_64=('c37354d3fb5edd46c7499c5e6dc94ef2b5a3da4ca709a46c6f3920e3da76cd08')
-sha256sums_aarch64=('7f0a0c804c81460603aa11cb83f302d08852c9719999d87cca34b0323b1739cc')
+sha256sums_x86_64=('2f97db5ccf2d50eeae80360c9ee427d3b50d94dda6c749c5d7c0e8179190daf4')
+sha256sums_aarch64=('d7e527906fecf29835eee3d793e559b73bbbfecafb55e67db4690e398df15514')
 
 package() {
     install -Dm755 lazyactions "$pkgdir/usr/bin/lazyactions"

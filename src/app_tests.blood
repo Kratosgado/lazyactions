@@ -302,3 +302,37 @@ test "j and k move within a list and h and l change panel" {
     press(mut s, 'h')
     assert s.pane == .Runs
 }
+
+fn asked_logs(s: State) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for r in s.outbox {
+        if r is .Logs { job } { out.push(job) }
+    }
+    out
+}
+
+test "downloads a finished log once and skips logs scrolled past" {
+    let s = State.new("o/r")
+    s.jobs_for = 10
+    let jobs: Vec<Job> = [
+        job(100, "a", "completed"), job(101, "b", "completed"),
+        job(102, "c", "completed"), job(103, "d", "completed"),
+    ]
+    s.receive(.Jobs { run: 10, items: move jobs })
+    s.move_selection(.Jobs, false)
+    s.move_selection(.Jobs, false)
+    s.move_selection(.Jobs, false)
+    // Two are downloading; 102 was passed by and 103 waits.
+    assert asked_logs(s).len() == 2 && s.log_state == .Loading
+    s.outbox.clear()
+    s.receive(.Logs { job: 100, text: "first" })
+    assert asked_logs(s).len() == 1 && asked_logs(s)[0] == 103
+    s.receive(.LogsFailed(101))
+    s.receive(.Logs { job: 103, text: "last" })
+    assert s.log_state == .Loaded && s.log.lines[0] == "last"
+    // Going back to a downloaded log asks for nothing.
+    s.outbox.clear()
+    assert s.jobs.select(0)
+    s.show_job()
+    assert asked_logs(s).len() == 0 && s.log.lines[0] == "first"
+}

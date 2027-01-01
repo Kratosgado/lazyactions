@@ -95,6 +95,17 @@ pub struct Hit {
     pub target: Target_
 }
 
+/// How many finished logs are kept; the oldest goes first.
+const CACHED_LOGS: u64 = 20
+
+/// Log downloads running at once. The third worker stays free for the lists.
+const LOG_DOWNLOADS: u64 = 2
+
+pub struct CachedLog {
+    pub job: u64
+    pub log: ParsedLog
+}
+
 pub struct State {
     pub repo: str
     pub branch: str
@@ -116,6 +127,10 @@ pub struct State {
     pub log: ParsedLog
     pub log_job: u64
     pub log_state: LogState
+    /// A finished job's log never changes, so each is downloaded once.
+    pub log_cache: Vec<CachedLog>
+    /// Jobs whose logs are being downloaded.
+    pub log_loading: Vec<u64>
     pub step: i64
     pub step_focused: bool
     pub rows: Vec<LogRow>
@@ -170,6 +185,8 @@ pub fn State.new(move repo: str) -> State {
         log: parse_log(""),
         log_job: 0,
         log_state: .Empty,
+        log_cache: [],
+        log_loading: [],
         step: -1,
         step_focused: true,
         rows: [],
@@ -225,6 +242,49 @@ pub fn State.clear_log(mut s: State) {
     s.follow = true
 }
 
+fn State.show_log(mut s: State, move log: ParsedLog) {
+    s.log = log
+    s.log_state = .Loaded
+    s.rows_width = 0
+}
+
+/// Shows the log of finished job `job` from the cache, or downloads it. When enough downloads
+/// are already running it waits for one to end, so logs scrolled past are never asked for.
+fn State.fetch_log(mut s: State, job: u64) {
+    for i in 0..s.log_cache.len() {
+        if s.log_cache[i].job == job {
+            let log: ParsedLog = s.log_cache[i].log.clone()
+            s.show_log(move log)
+            return
+        }
+    }
+    s.log_state = .Loading
+    for i in 0..s.log_loading.len() {
+        if s.log_loading[i] == job { return }
+    }
+    if s.log_loading.len() >= LOG_DOWNLOADS { return }
+    s.log_loading.push(job)
+    s.ask(.Logs(job))
+}
+
+fn State.cache_log(mut s: State, job: u64, log: ParsedLog) {
+    if log.lines.len() == 0 { return }
+    if s.log_cache.len() >= CACHED_LOGS {
+        try { let _ = s.log_cache.remove(0)? } catch { _ => () }
+    }
+    s.log_cache.push(CachedLog { job, log: log.clone() })
+}
+
+/// Ends a download, and starts the one for the job on screen if it was waiting.
+fn State.log_downloaded(mut s: State, job: u64) {
+    let rest = Vec.new<u64>()
+    for i in 0..s.log_loading.len() {
+        if s.log_loading[i] != job { rest.push(s.log_loading[i]) }
+    }
+    s.log_loading = rest
+    if job != s.log_job && s.log_state == .Loading { s.fetch_log(s.log_job) }
+}
+
 /// Points the log view at the selected job, asking for its log once it has finished.
 pub fn State.show_job(mut s: State) {
     let .Some(job) = s.jobs.current() else {
@@ -235,8 +295,7 @@ pub fn State.show_job(mut s: State) {
     if job.id == s.log_job {
         // Already showing it: only react to it finishing.
         if done && (s.log_state == .Queued || s.log_state == .Running) {
-            s.log_state = .Loading
-            s.ask(.Logs(job.id))
+            s.fetch_log(job.id)
         } else if !done {
             s.log_state = if job.status == "queued" { .Queued } else { .Running }
         }
@@ -245,8 +304,7 @@ pub fn State.show_job(mut s: State) {
     s.clear_log()
     s.log_job = job.id
     if done {
-        s.log_state = .Loading
-        s.ask(.Logs(job.id))
+        s.fetch_log(job.id)
     } else {
         s.log_state = if job.status == "queued" { .Queued } else { .Running }
     }
@@ -348,13 +406,15 @@ pub fn State.receive(mut s: State, move reply: Reply) {
             s.show_job()
         }
         .Logs { job, text } => {
-            if job != s.log_job { return }
-            s.log = parse_log(text)
-            s.log_state = .Loaded
-            s.rows_width = 0
+            // Keep it even if the selection has moved on; it is already paid for.
+            let log = parse_log(text)
+            s.cache_log(job, log)
+            if job == s.log_job { s.show_log(move log) }
+            s.log_downloaded(job)
         }
         .LogsFailed { job } => {
             if job == s.log_job { s.log_state = .Failed }
+            s.log_downloaded(job)
         }
         .Done { note, reload } => {
             s.note(move note, 2000)

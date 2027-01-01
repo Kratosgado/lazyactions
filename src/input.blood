@@ -263,16 +263,6 @@ fn State.step_pane(mut s: State, up: bool) -> bool {
     false
 }
 
-/// Reloads what hangs below the newly focused Actions pane.
-fn State.reload_pane(mut s: State) {
-    match s.pane {
-        .Workflows => s.load_runs(),
-        .Runs => s.load_jobs(),
-        .Jobs => s.show_job(),
-        _ => (),
-    }
-}
-
 /// What `y` puts on the clipboard for the focused pane.
 fn State.yank_text(s: State) -> str {
     match s.pane {
@@ -398,9 +388,9 @@ pub fn State.key(mut s: State, code: u32, mods: u8) -> bool {
         }
     } else if s.help {
         return false
-    } else if code == terminal.KEY_UP {
+    } else if code == terminal.KEY_UP || code == 'k' {
         if s.fullscreen { s.scroll_log(true, 1) } else { s.vertical(true) }
-    } else if code == terminal.KEY_DOWN {
+    } else if code == terminal.KEY_DOWN || code == 'j' {
         if s.fullscreen { s.scroll_log(false, 1) } else { s.vertical(false) }
     } else if code == terminal.KEY_PAGE_UP {
         s.scroll_log(true, s.log_height)
@@ -424,10 +414,6 @@ pub fn State.key(mut s: State, code: u32, mods: u8) -> bool {
                 }
             }
         }
-    } else if code == 'k' {
-        if s.step_pane(true) { s.reload_pane() }
-    } else if code == 'j' {
-        if s.step_pane(false) { s.reload_pane() }
     } else if code == 'h' || code == terminal.KEY_LEFT || (code == terminal.KEY_TAB && (mods & terminal.MOD_SHIFT) != 0) {
         let _ = s.step_pane(true)
     } else if code == 'l' || code == terminal.KEY_RIGHT || code == terminal.KEY_TAB {

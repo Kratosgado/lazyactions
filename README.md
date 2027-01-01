@@ -83,8 +83,7 @@ Named colours are your terminal's palette, so the app follows the terminal theme
 | Key | Action |
 |---|---|
 | `A` `S` `V` `E` | Actions, Secrets, Variables, Environments |
-| `j` / `k` | Next / previous panel |
-| `↑` / `↓` | Move in a list, pick a step, or scroll logs |
+| `j` `k` `↓` `↑` | Move in a list, pick a step, or scroll logs |
 | `w` / `s` | Previous / next job |
 | `h` `l` `←` `→` `Tab` `Shift+Tab` | Move between panes |
 | `1` / `2` | Info / Logs tab |

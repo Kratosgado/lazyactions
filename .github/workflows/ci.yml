@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request replaces the run in progress.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     strategy:
@@ -23,13 +28,41 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Ubuntu 22.04 ships an older Clang than Blood needs.
+      # Ubuntu 22.04 ships an older Clang than Blood needs. The packages are cached so that
+      # only the first run has to reach apt.llvm.org.
+      - name: Cache Clang packages
+        if: runner.os == 'Linux'
+        uses: actions/cache@v6
+        with:
+          path: ~/clang-debs
+          key: clang-18-${{ matrix.runner }}
+
       - name: Install Clang 18
         if: runner.os == 'Linux'
         run: |
-          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
-          sudo bash /tmp/llvm.sh 18
+          if ! ls ~/clang-debs/*.deb >/dev/null 2>&1; then
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/llvm.asc >/dev/null
+            echo "deb http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+            sudo apt-get update
+            sudo apt-get clean
+            sudo apt-get install -y --download-only --no-install-recommends clang-18
+            mkdir -p ~/clang-debs
+            cp /var/cache/apt/archives/*.deb ~/clang-debs/
+          fi
+          sudo apt-get install -y --no-install-recommends ~/clang-debs/*.deb
           echo "BLOOD_CC=clang-18" >> "$GITHUB_ENV"
+
+      # Blood's cache is content-addressed, so an older one only saves work. It holds the
+      # compiled stdlib and dependencies. Release tags restore what main saved.
+      - name: Choose the Blood cache directory
+        run: echo "XDG_CACHE_HOME=$RUNNER_TEMP/cache" >> "$GITHUB_ENV"
+
+      - name: Cache Blood builds
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cache/blood
+          key: blood-${{ matrix.target }}-${{ hashFiles('scripts/install-blood.sh') }}-${{ hashFiles('package.lock', '**/*.blood') }}
+          restore-keys: blood-${{ matrix.target }}-${{ hashFiles('scripts/install-blood.sh') }}-
 
       - name: Install Blood
         run: |

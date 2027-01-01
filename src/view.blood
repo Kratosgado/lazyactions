@@ -420,7 +420,7 @@ fn logs_lines(mut s: State, x: u64, y: u64, w: u64, h: u64) -> Vec<Line> {
     if job is .Some(j) { out = heading("Logs: ${j.name}") }
     let steps = s.log.steps.len()
     if steps > 0 {
-        out.push(plain(if s.step_focused { "  Steps: (↑/↓ select, Enter focus logs)" } else { "  Steps: (Esc back to steps)" }))
+        out.push(plain(if s.step_focused { "  Steps: (j/k select, Enter focus logs)" } else { "  Steps: (Esc back to steps)" }))
         out.push(blank())
         // The list takes at most a third of the panel, scrolled to keep the selection in view.
         let room = std.num.max(h / 3, 3u64)
@@ -500,7 +500,7 @@ fn hints(s: State) -> str {
             .Workflows => "[t]rigger [y]ank [/]filter",
             .Runs => "[c]ancel [r]erun [R]erun-failed [y]ank",
             _ => if s.tab == .Logs && s.log.steps.len() > 0 {
-                if s.step_focused { "[↑/↓]step [Enter]logs [L]fullscreen" } else { "[↑/↓]scroll [Esc]steps [L]fullscreen" }
+                if s.step_focused { "[j/k]step [Enter]logs [L]fullscreen" } else { "[j/k]scroll [Esc]steps [L]fullscreen" }
             } else {
                 "[L]fullscreen [y]ank"
             },
@@ -512,7 +512,7 @@ fn hints(s: State) -> str {
     } else {
         "[n]ew [d]elete [y]ank URL [Enter]secrets [/]filter"
     }
-    let nav: str = if s.section == .Actions { "[j/k]panel [↑/↓]list [w/s]job" } else { "[j/k]panel [↑/↓]list" }
+    let nav: str = if s.section == .Actions { "[h/l]panel [j/k]list [w/s]job" } else { "[h/l]panel [j/k]list" }
     let tabs: str = if s.section == .Actions { " [1]info [2]logs" } else { "" }
     "$nav $action$tabs [?]help [q]uit"
 }
@@ -566,8 +566,7 @@ fn help_lines() -> Vec<Line> {
     let rows: Vec<str> = [
         "Sections      A actions   S secrets   V variables   E environments",
         "",
-        "j / k         Next / previous panel",
-        "↑ / ↓         Move in list, pick a step, or scroll logs",
+        "j k ↓ ↑       Move in list, pick a step, or scroll logs",
         "w / s         Previous / next job",
         "h l ← →       Previous / next pane (also Tab, Shift+Tab)",
         "",

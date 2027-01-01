@@ -289,3 +289,16 @@ test "renders through the terminal toolkit" {
     assert app.contains("[A]ctions")
     assert app.contains("[q]uit")
 }
+
+test "j and k move within a list and h and l change panel" {
+    let s = loaded()
+    s.pane = .Runs
+    press(mut s, 'j')
+    assert s.pane == .Runs && s.runs.sel == 1
+    press(mut s, 'k')
+    assert s.pane == .Runs && s.runs.sel == 0
+    press(mut s, 'l')
+    assert s.pane == .Jobs
+    press(mut s, 'h')
+    assert s.pane == .Runs
+}
